@@ -87,7 +87,7 @@ def main(argv=None):
     if not companions:
         return 0
     metadata = json.loads(subprocess.run(['cargo', 'metadata', '--locked', '--format-version', '1'],
-                                         check=True, stdout=subprocess.PIPE, text=True).stdout)
+                                         check=True, stdout=subprocess.PIPE, encoding='utf-8').stdout)
     out = args.out.resolve()
     out.mkdir(parents=True, exist_ok=True)
     root = args.target_root.resolve()

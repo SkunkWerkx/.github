@@ -129,11 +129,12 @@ jobs:
 
       # setup-r-dependencies decides on pandoc with pak::pkg_deps("."), which resolves from the
       # repositories alone and so cannot find the pinned companion installed above (a package
-      # CRAN may not have yet). With a pin the decision is made here, by the action's own rule
-      # (rmarkdown among DESCRIPTION's direct dependencies), and handed to each call below.
+      # CRAN may not have yet), nor the one release mode hands it as a url:: extra. With a pin
+      # or in release mode the decision is made here, by the action's own rule (rmarkdown among
+      # DESCRIPTION's direct dependencies), and handed to each call below.
       - name: Does the R package need pandoc
         id: pandoc
-        if: steps.companions.outputs.active == 'true'
+        if: steps.companions.outputs.active == 'true' || steps.companions.outputs.mode == 'release'
         working-directory: r
         shell: Rscript {0}
         run: |

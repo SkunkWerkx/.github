@@ -1628,9 +1628,9 @@ CACHE_OFF = ('actions/setup-python', 'actions/setup-java', 'actions/setup-dotnet
 # cargo-semver-checks' rustdoc cache (target/semver-checks/cache): the baseline it builds sees the
 # host's Cargo patch, so a pin's rustdoc is the pin's.
 SEMVER = 'obi1kenobi/cargo-semver-checks-action'
-# setup-r-dependencies' install-pandoc, decided by the `pandoc` step only with a pin; without
-# one that step is skipped, its output is empty and the action makes its own decision, as HEAD's
-# steps, which set none.
+# setup-r-dependencies' install-pandoc, decided by the `pandoc` step only with a pin or in release
+# mode; otherwise that step is skipped, its output is empty and the action makes its own decision,
+# as HEAD's steps, which set none.
 PANDOC = '${{ steps.pandoc.outputs.install }}'
 
 KEYED_KINDS = ('actions/cache', 'actions/cache/restore', 'actions/cache/save', 'r-lib/actions/setup-r-dependencies',
@@ -3079,14 +3079,15 @@ class RWorkflowTests(unittest.TestCase):
 
     def test_with_a_pin_pandoc_is_decided_without_pak(self):
         # pak::pkg_deps("."), the action's own pandoc check, resolves from the repositories alone
-        # and failed on a pinned companion CRAN does not have yet. With a pin the `pandoc` step
-        # decides by DESCRIPTION, before every install, and each install takes its answer.
+        # and failed on a pinned companion CRAN does not have yet, and in release mode on the one
+        # handed over as a url:: extra. With a pin or in release mode the `pandoc` step decides
+        # by DESCRIPTION, before every install, and each install takes its answer.
         for workflow in self.JOBS:
             with self.subTest(workflow=workflow):
                 steps = self.steps(workflow)
                 fetch = next(i for i, s in enumerate(steps) if s.get('uses') == FETCH_USES)
                 pandoc = next(i for i, s in enumerate(steps) if s.get('id') == 'pandoc')
-                self.assertIn(self.ACTIVE, steps[pandoc]['if'])
+                self.assertEqual(steps[pandoc]['if'], f'{self.ACTIVE} || {self.RELEASE}')
                 self.assertEqual(steps[pandoc]['shell'], 'Rscript {0}')
                 self.assertIn('"rmarkdown" %in% deps', steps[pandoc]['run'])
                 installs = [i for i, s in enumerate(steps) if str(s.get('uses', '')).startswith(self.SRD)]
