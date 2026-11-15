@@ -338,6 +338,12 @@ case "$binding" in
       . /companion.sh
       companion_npm /src /work /forge /work/typescript unpack
       cd /work/typescript
+      # Without a pin (release mode, or no companions at all) nothing was unpacked: a package
+      # that needs another beside it (peerDependencies) takes the registry copy its lock names,
+      # as the Node container above did.
+      if [ ! -f /src/.companions/env ] && grep -q "\"peerDependencies\"" package.json; then
+        bun install --frozen-lockfile
+      fi
       echo "== bun $(bun --version), Alpine $(cat /etc/alpine-release), $RID"
       # The package script test:bun, as the hosted legs run it: its flags, a timeout among them,
       # hold here too.

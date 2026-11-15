@@ -1017,7 +1017,13 @@ class FetchStepTests(unittest.TestCase):
             at = text.index(needle, at) + len(needle)
         node = text[text.index('\n  node)'):text.index('\n  ruby)')]
         self.assertEqual(node.count('-v "$forge_scripts:/forge:ro"'), 2)
-        self.assertEqual(len(self.NPM_INSTALL.findall(node)), 1)
+        # Two installs: the build container's, and Bun's, which runs only without a pin (release
+        # mode, where the registry copy is the companion) and so never over an unpacked one.
+        self.assertEqual(len(self.NPM_INSTALL.findall(node)), 2)
+        unpack = node.index('companion_npm /src /work /forge /work/typescript unpack')
+        guard = node.index('if [ ! -f /src/.companions/env ] && grep -q "\\"peerDependencies\\"" package.json; then\n'
+                           '        bun install --frozen-lockfile', unpack)
+        self.assertLess(guard, node.index('bun run test:bun', unpack))
 
     PROOF_GATES = ('steps.companions.outputs.active', 'steps.fetch.outputs.active', 'inputs.companions')
 
