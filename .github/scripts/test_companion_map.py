@@ -105,9 +105,10 @@ class ProducerTests(unittest.TestCase):
             self.assertEqual(companion_map.unmatched(CFG, root), sorted(touched))
 
     def test_renaming_the_core_native_upload_is_caught(self):
-        # Negative control: the non-musl native-<rid> comes only from hyper-core.yml's core job.
-        self.assert_rename_is_caught('workflows/hyper-core.yml', 'name: native-${{ matrix.rid }}',
-                                     'name: corelib-${{ matrix.rid }}',
+        # Negative control: the non-musl native-<rid> comes only from the core's suite action,
+        # which hyper-core.yml's core job runs.
+        self.assert_rename_is_caught('actions/suite-core/action.yml', 'name: native-${{ inputs.rid }}',
+                                     'name: corelib-${{ inputs.rid }}',
                                      [f'native-{rid}' for rid in ('linux-arm64', 'linux-x64', 'osx-arm64', 'win-arm64', 'win-x64')])
 
     def test_renaming_the_php_upload_is_caught(self):
@@ -143,15 +144,13 @@ class ProducerTests(unittest.TestCase):
     def test_producers_are_board_workflows_only(self):
         names = {p.name for p in companion_map.producer_workflows()}
         self.assertTrue(names)
-        self.assertFalse(names & set(companion_map.LEGACY_WORKFLOWS))
         self.assertFalse([n for n in names if n.startswith(('hyper-pack-', 'hyper-publish-', 'hyper-prepare-'))])
         self.assertIn('hyper-build-php-extension.yml', names)
 
     def test_all_artifacts_is_the_union(self):
         union = set()
         for l in companion_map.legs() + list(companion_map.CONSUMER_LEGS):
-            if l.workflow not in companion_map.LEGACY_WORKFLOWS:
-                union |= set(companion_map.artifacts_for(l, 'hypercast', CFG))
+            union |= set(companion_map.artifacts_for(l, 'hypercast', CFG))
         self.assertEqual(companion_map.all_artifacts(CFG), union)
         for expected in ('pypi-wheels-sdist', 'pypi-wheels-pyodide', 'node-wasm32-wasip1', 'node-osx-x64',
                          'wasm-emscripten-staticlib', 'swift-release-assets', 'c-packages-ci', 'static-libs',
@@ -202,12 +201,6 @@ class MappingRowTests(unittest.TestCase):
             with self.subTest(job=job):
                 self.assertEqual(ecos(workflow, job, rid), ['go'])
                 self.assertEqual(arts(workflow, job, rid), [])
-        # The Go lint regenerates the translated core (TestCoreIsCurrent), which builds the
-        # consumer's crate, and with it the companion's: the Cargo patch as well as the replace.
-        for workflow, job, rid in (('hyper-check-core.yml', 'lint-go', None),):
-            with self.subTest(job=job):
-                self.assertEqual(ecos(workflow, job, rid), ['rust', 'go'])
-                self.assertEqual(arts(workflow, job, rid), [])
 
     def test_python(self):
         self.assertEqual(ecos('hyper-test-python.yml', 'test', 'osx-arm64'), ['rust', 'python'])
@@ -236,9 +229,6 @@ class MappingRowTests(unittest.TestCase):
                          ['native-win-arm64', 'ruby-native-win-arm64-3.4', 'ruby-native-win-arm64-4.0'])
         self.assertEqual(arts('hyper-test-ruby.yml', 'test-musl', 'linux-musl-arm64'),
                          ['native-linux-musl-arm64', 'ruby-native-linux-musl-arm64-3.4', 'ruby-native-linux-musl-arm64-4.0'])
-        # osx-x64 has no platform gem: Fiddle on the leg's native library alone.
-        self.assertEqual(arts('hyper-build-native.yml', 'build-native-osx-x64', 'osx-x64'),
-                         ['jni-osx-x64', 'native-osx-x64', 'node-osx-x64'])
         # The ruby.wasm build takes HyperCast's own wasm32-wasip1 archive for its minor (from
         # build-ruby-wasm on the companion's board), on any runner: no rid in the name.
         self.assertEqual(ecos('hyper-build-wasm.yml', 'build-ruby-wasm', abi='4.0'), ['rust', 'ruby'])
@@ -253,10 +243,6 @@ class MappingRowTests(unittest.TestCase):
         self.assertEqual(arts('hyper-test-java.yml', 'test', 'linux-arm64'), ['jni-linux-arm64', 'native-linux-arm64'])
         self.assertEqual(arts('hyper-test-java.yml', 'test-musl', 'linux-musl-x64'), ['jni-linux-musl-x64', 'native-linux-musl-x64'])
         self.assertEqual(arts('hyper-test-java.yml', 'test-osx-x64', 'osx-x64'), ['jni-osx-x64', 'native-osx-x64'])
-        # spotlessCheck resolves no dependency (measured: Gradle's module cache holds no HyperCast
-        # after it), and runs before the fetch; the JNI crate's clippy and tests need the Rust core.
-        self.assertEqual(ecos('hyper-check-core.yml', 'lint-java-jni'), ['rust'])
-        self.assertIn(('hyper-check-core.yml', 'format-java'), companion_map.NO_COMPANION)
 
     def test_csharp(self):
         self.assertEqual(ecos('hyper-test-csharp.yml', 'test', 'win-x64'), ['csharp'])
@@ -270,11 +256,6 @@ class MappingRowTests(unittest.TestCase):
         self.assertEqual(ecos('ci.yml', 'test-apple-mobile'), ['go', 'csharp', 'swift', 'c'])
         self.assertEqual(arts('ci.yml', 'test-apple-mobile'), ['c-packages-ci', 'static-libs', 'swift-release-assets'])
         self.assertEqual(arts('ci.yml', 'test-nuget-package', 'linux-x64'), ['native-linux-x64', 'static-libs'])
-        # `dotnet format whitespace` restores nothing (measured: no project.assets.json, no package
-        # folder), so the C# lint never meets the companion.
-        for key in (('hyper-check-core.yml', 'format-csharp'),):
-            with self.subTest(key=key):
-                self.assertIn(key, companion_map.NO_COMPANION)
 
     def test_php(self):
         self.assertEqual(ecos('hyper-build-php-extension.yml', 'build', 'win-x64', minor='8.3'), ['rust', 'php'])
@@ -290,16 +271,10 @@ class MappingRowTests(unittest.TestCase):
 
     def test_swift(self):
         for workflow, job, rid in (('hyper-test-swift.yml', 'test', 'win-arm64'),
-                                   ('hyper-test-swift-static.yml', 'test-swift-static', 'linux-arm64')):
-            with self.subTest(workflow=workflow):
+                                   ('hyper-test-swift.yml', 'test', 'linux-arm64')):
+            with self.subTest(workflow=workflow, rid=rid):
                 self.assertEqual(ecos(workflow, job, rid), ['swift'])
                 self.assertEqual(arts(workflow, job, rid), ['swift-release-assets'])
-        # SwiftLint (the static build, syntax rules only) and `swift format lint` read files and
-        # resolve no package (measured: no .build, no Package.resolved, nothing in SwiftPM's caches).
-        for key in (('hyper-check-core.yml', 'lint-swift'),
-                    ('hyper-check-core.yml', 'format-swift')):
-            with self.subTest(key=key):
-                self.assertIn(key, companion_map.NO_COMPANION)
         self.assertNotIn('swift-lint', companion_map.ROLES)
 
     def test_r(self):
@@ -317,15 +292,6 @@ class MappingRowTests(unittest.TestCase):
         # reads the companion's archive.
         self.assertIn(('hyper-test-c.yml', 'pack'), companion_map.NO_COMPANION)
         self.assertEqual(ecos('hyper-test-c.yml', 'pack', 'linux-x64'), [])
-
-    def test_build_native_shards(self):
-        self.assertEqual(ecos('hyper-build-native.yml', 'build-native', 'win-x64', shard='swift-ruby'), ['rust', 'ruby', 'swift'])
-        self.assertEqual(arts('hyper-build-native.yml', 'build-native', 'win-x64', shard='swift-ruby'),
-                         ['native-win-x64', 'ruby-native-win-x64-3.4', 'ruby-native-win-x64-4.0', 'swift-release-assets'])
-        self.assertEqual(ecos('hyper-build-native.yml', 'build-native', 'win-x64', shard='ffi'),
-                         ['rust', 'go', 'python', 'npm', 'java', 'csharp', 'r'])
-        self.assertEqual(ecos('hyper-build-native.yml', 'build-native', 'linux-x64', shard='all'),
-                         ['rust', 'go', 'python', 'npm', 'ruby', 'java', 'csharp', 'swift', 'r'])
 
 
 class LegStringTests(unittest.TestCase):
@@ -348,8 +314,6 @@ class LegStringTests(unittest.TestCase):
                          leg('hyper-test-ruby.yml', 'test', 'win-x64', abi='3.4'))
         self.assertEqual(self.parse('hyper-build-php-extension.yml:build:win-x64:minor=8.5:ts=zts'),
                          leg('hyper-build-php-extension.yml', 'build', 'win-x64', minor='8.5', ts='zts'))
-        self.assertEqual(self.parse('hyper-build-native.yml:build-native:win-x64:shard=ffi'),
-                         leg('hyper-build-native.yml', 'build-native', 'win-x64', shard='ffi'))
         # Syntax only: whether the job reads the keys is artifacts_for's question.
         self.assertEqual(self.parse('hyper-test-r.yml:test:abi=3.4:minor=8.4'),
                          leg('hyper-test-r.yml', 'test', None, abi='3.4', minor='8.4'))
@@ -358,7 +322,8 @@ class LegStringTests(unittest.TestCase):
         for text in ('', 'hyper-test-go.yml', 'hyper-test-go.yml:', ':test', 'hyper-test-go.yml:test:',
                      'hyper-test-go.yml:test:linux-x64:abi', 'hyper-test-go.yml:test:linux-x64:abi=',
                      'hyper-test-go.yml:test:linux-x64:abl=3.4', 'hyper-test-go.yml:test:linux-x64:abi=3.4:abi=4.0',
-                     'hyper-test-go.yml:test:linux-x64:linux-arm64', 'hyper-test-go.yml:test:linux x64'):
+                     'hyper-test-go.yml:test:linux-x64:linux-arm64', 'hyper-test-go.yml:test:linux x64',
+                     'hyper-test-ruby.yml:test:linux-x64:shard=ffi'):
             with self.subTest(text=text):
                 with self.assertRaises(ValueError):
                     self.parse(text)
@@ -387,30 +352,16 @@ class LegStringTests(unittest.TestCase):
                          ['php-ext-linux-x64-8.4-zts'])
         self.assertEqual(self.text_arts('hyper-build-php-extension.yml:build:linux-x64:minor=8.4:ts=nts'),
                          ['php-ext-linux-x64-8.4'])
-        # The build-native shard: its ecosystems and its artifacts.
-        ffi = self.parse('hyper-build-native.yml:build-native:win-x64:shard=ffi')
-        self.assertEqual(companion_map.ecosystems_for(ffi), ['rust', 'go', 'python', 'npm', 'java', 'csharp', 'r'])
-        self.assertEqual(companion_map.artifacts_for(ffi, 'hypercast', CFG),
-                         ['jni-win-x64', 'native-win-x64', 'node-win-x64', 'pypi-wheels-win-x64', 'static-libs'])
-        self.assertEqual(self.text_arts('hyper-build-native.yml:build-native:win-x64:shard=swift-ruby:abi=4.0'),
-                         ['native-win-x64', 'ruby-native-win-x64-4.0', 'swift-release-assets'])
-        with self.assertRaisesRegex(ValueError, 'shard'):
-            self.text_arts('hyper-build-native.yml:build-native:win-x64:shard=nope')
 
     def test_keys_the_legs_job_never_reads_are_refused(self):
         for text, unread in (('hyper-test-go.yml:test:linux-x64:abi=3.4', 'abi'),
                              ('hyper-test-r.yml:test:abi=3.4:minor=8.4', 'abi, minor'),
                              ('hyper-test-ruby.yml:test:linux-x64:minor=8.4', 'minor'),
                              ('hyper-build-php-extension.yml:build:linux-x64:minor=8.4:abi=3.4', 'abi'),
-                             ('hyper-test-ruby.yml:test:linux-x64:abi=3.4:ts=zts', 'ts'),
-                             ('hyper-test-ruby.yml:test:linux-x64:shard=ffi', 'shard')):
+                             ('hyper-test-ruby.yml:test:linux-x64:abi=3.4:ts=zts', 'ts')):
             with self.subTest(text=text):
                 with self.assertRaisesRegex(ValueError, f'reads no {unread}'):
                     self.text_arts(text)
-        # A shard job reads shard=, and abi= where its shard takes a Ruby template.
-        self.text_arts('hyper-build-native.yml:build-native:win-x64:shard=swift-ruby:abi=4.0')
-        with self.assertRaisesRegex(ValueError, 'reads no abi'):
-            self.text_arts('hyper-build-native.yml:build-native:win-x64:shard=ffi:abi=4.0')
 
     def test_every_matrix_leg_round_trips_through_its_string(self):
         for l in companion_map.legs():

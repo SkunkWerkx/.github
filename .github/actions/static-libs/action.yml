@@ -4,8 +4,8 @@ description: >
   default) and places each archive where the binding that links it expects it: the Swift
   artifact bundle (all eight RIDs and WebAssembly) and the C# package's staticlibs
   directory (Native AOT, all eight RIDs). With `upload`, the archives leave the job as the
-  `static-libs` artifact, laid out by those same repository paths — what a caller's
-  stage-native-binaries.yml commits and hyper-pack-nuget.yml packs. (Go links no archive:
+  `static-libs` artifact, laid out by those same repository paths — what
+  hyper-build-static.yml zips for the release and hyper-pack-nuget.yml packs. (Go links no archive:
   its core is committed Go source, translated from the crate's wasm32-wasip1 build.)
   The Rust toolchain and python3 must already be installed.
 
@@ -102,8 +102,8 @@ runs:
         name: static-libs
         path: ${{ runner.temp }}/static-libs
 
-    # Attested for the same reason the shared libraries are: stage-native-binaries.yml
-    # commits these bytes and hyper-pack-nuget.yml packs them, and every consumer who links
+    # Attested for the same reason the shared libraries are: the release ships these bytes
+    # (the Swift zips, and what hyper-pack-nuget.yml packs), and every consumer who links
     # one gets it inside their own executable. The signer identity is the calling reusable
     # workflow's, so verifying needs --signer-repo SkunkWerkx/.github.
     - name: Attest the static libraries' provenance

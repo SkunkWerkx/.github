@@ -6,8 +6,8 @@ name: HyperForge — test the TypeScript binding
 # with its linters first when the caller says so. It never builds a second core: the bindings that
 # load the shared library download it, the ones that link the static archive download
 # `static-libs`, and the ones that compile their own extension from rust/ download nothing.
-# The steps are hyper-build-native.yml's, with that job's `!cancelled()` and shard guards
-# gone: here a red step is the binding's own, and the job stops on it.
+# No step carries a `!cancelled()` guard: a red step is the binding's own, and the job
+# stops on it.
 #
 # TypeScript (napi-rs): the addon is its own cdylib path-depending on rust/, built on every
 # leg, tested on Node and on Bun, shipped as `node-<rid>`; on Alpine in Node's own image, then
@@ -99,119 +99,19 @@ jobs:
           ref: ${{ job.workflow_sha }}
           path: .hyperforge
           persist-credentials: false
-      - uses: dtolnay/rust-toolchain@b725eda525362e7cf34af9a7243cac1e3f01a7ec # stable
+      # The leg's steps live in one action, which hyper-board.yml's legs run too (suite-typescript): the
+      # toolchain, the companion fetch, the lint when asked, then the build and the suite.
+      - name: The TypeScript binding's steps
+        uses: ./.hyperforge/.github/actions/suite-typescript
         with:
-          components: ${{ inputs.lint && matrix.rid == 'linux-x64' && 'rustfmt, clippy' || '' }}
-      - uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7.1.0
-        with:
-          node-version: ${{ inputs.node_version }}
-      - uses: oven-sh/setup-bun@0c5077e51419868618aeaa5fe8019c62421857d6 # v2.2.0
-        with:
-          bun-version: ${{ inputs.bun_version }}
-
-      # The pinned companion (companion-pins): nothing without a `companions` block in hyper.json,
-      # the release guard alone in a release dispatch, and otherwise the Cargo patch and the npm
-      # wiring (HyperCast packed with this leg's addon, typescript/'s dependency and lock pointed at
-      # that tarball), each proven, before the addon builds and before the install. After the setups,
-      # whose cargo and Bun the wiring runs.
-      - name: Fetch the companions
-        id: companions
-        uses: ./.hyperforge/.github/actions/fetch-companions
-        with:
+          attest_native: ${{ inputs.attest_native }}
+          bun_version: ${{ inputs.bun_version }}
           leg: hyper-test-typescript.yml:test:${{ matrix.rid }}
-
-      - name: Install the dev dependencies
-        if: inputs.lint && matrix.rid == 'linux-x64'
-        working-directory: typescript
-        shell: bash
-        run: if [ -f bun.lock ]; then bun install --frozen-lockfile; else npm ci; fi
-
-      - name: The install took the pinned companion
-        if: inputs.lint && matrix.rid == 'linux-x64' && steps.companions.outputs.active == 'true'
-        env:
-          FETCH_PYTHON: ${{ steps.companions.outputs.python }}
-        run: '"$FETCH_PYTHON" .hyperforge/.github/scripts/companion_origin.py npm --root . --dir typescript --installed'
-
-      # Biome (typescript/biome.json): the lint rules and the formatter, both checked.
-      - name: bun run lint
-        if: inputs.lint && matrix.rid == 'linux-x64'
-        working-directory: typescript
-        run: bun run lint
-
-      - name: cargo fmt --check
-        if: inputs.lint && matrix.rid == 'linux-x64'
-        working-directory: typescript
-        run: cargo fmt --check
-
-      - name: cargo clippy
-        if: inputs.lint && matrix.rid == 'linux-x64'
-        working-directory: typescript
-        run: cargo clippy --release -- -D warnings
-
-      # The addon built for this leg's own target — every runner here is native, so napi's
-      # --platform picks the host triple — then the suite on Node and on Bun. The addon is its
-      # own cdylib in typescript/, path-depending on rust/ and building into typescript/target,
-      # so it never touches the core library the other suites load.
-      #
-      # `--js binding.js --dts binding.d.ts` is in the package's build script for a reason:
-      # without them napi writes its own loader over the hand-written index.js and index.d.ts.
-      # The git diff after the build is what proves no napi release changed what it writes.
-      - name: Build the TypeScript (napi-rs) addon
-        id: node_addon
-        run: |
-          set -euo pipefail
-          (cd typescript && { if [ -f bun.lock ]; then bun install --frozen-lockfile; else npm ci; fi; } && bun run --bun build)
-          git diff --exit-code -- typescript/index.js typescript/index.d.ts typescript/binding.js typescript/binding.d.ts
-          ls -l typescript/*.node
-
-      # Print-only, for now: the highest glibc symbol version the addon references. The core's
-      # 2.34 floor is a no_std library's; the addon links std, so its floor is measured here
-      # first and stated in the TypeScript README from that, then enforced.
-      - name: glibc the TypeScript addon references (printed, never fails)
-        if: ${{ inputs.mode != 'pr' && (runner.os == 'Linux') }}
-        continue-on-error: true
-        run: |
-          echo "::group::glibc symbol versions referenced by typescript/*.node"
-          objdump -T typescript/*.node | grep -o 'GLIBC_[0-9.]*' | sort -V | uniq || true
-          echo "newest: $(objdump -T typescript/*.node | grep -o 'GLIBC_[0-9.]*' | sort -V | uniq | tail -1)"
-          echo "::endgroup::"
-
-      # After the last install, in the directory both suites run in: Node resolves the companion
-      # from typescript/node_modules, whose addon is the pinned one.
-      - name: The suites take the pinned companion
-        if: steps.companions.outputs.active == 'true'
-        env:
-          FETCH_PYTHON: ${{ steps.companions.outputs.python }}
-        run: '"$FETCH_PYTHON" .hyperforge/.github/scripts/companion_origin.py npm --root . --dir typescript --installed'
-
-      - name: Test TypeScript bindings on Node
-        working-directory: typescript
-        run: |
-          set -euo pipefail
-          bun run test
-          bun run typecheck
-
-      # Bun's own runtime on Windows ARM64 is not verified yet; until it is, this run skips that
-      # leg (Bun the package manager installs there like everywhere else).
-      - name: Test TypeScript bindings on Bun
-        if: ${{ inputs.mode != 'pr' && (matrix.rid != 'win-arm64') }}
-        working-directory: typescript
-        run: bun run test:bun
-
-      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
-        if: inputs.mode != 'pr'
-        with:
-          name: node-${{ matrix.rid }}
-          path: typescript/*.node
-          if-no-files-found: error
-
-      # The same attestation, for the same reason, as this leg's native library.
-      - name: Attest the TypeScript addon's build provenance
-        if: >-
-          inputs.node && inputs.attest_native && github.event.inputs.purpose == 'release'
-        uses: actions/attest-build-provenance@4d101475d8b20a2381f78447822ac1eab6504dd8 # v4.2.2
-        with:
-          subject-path: typescript/*.node
+          lint: ${{ inputs.lint }}
+          mode: ${{ inputs.mode }}
+          node: ${{ inputs.node }}
+          node_version: ${{ inputs.node_version }}
+          rid: ${{ matrix.rid }}
 
   test-musl:
     if: inputs.node && inputs.mode != 'pr'

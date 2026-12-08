@@ -51,12 +51,12 @@ Sources: [Windows Developer Blog, WSL containers GA](https://blogs.windows.com/w
 | Go | newest stable | — | gopls, dlv, revive 1.17.1, actionlint 1.7.12 (CI pins), TinyGo |
 | TypeScript | Node **newest LTS** (26 now; 27 from 2027-10-20 under Node's one-major-a-year schedule), npm latest, Bun latest | — | Biome per repo |
 | R | newest release, from the newest CRAN `trixie-cranNN` suite (`trixie-cran46` now) | — | rcmdcheck, testthat, lintr (what CI's R legs use) |
-| Swift | newest release via swiftly, plus its **static Linux SDK** (`hyper-test-swift-static`) | — | SwiftLint 0.65.1 (CI pin, static binary) |
+| Swift | newest release via swiftly, plus its **static Linux SDK** (`hyper-test-swift.yml`'s `swift-static-suite` steps) | — | SwiftLint 0.65.1 (CI pin, static binary) |
 | Cross-cutting | gh, ShellCheck, pwsh, hyperfine, Claude Code | | |
 
 Tools whose output CI compares (ruff, revive, actionlint, SwiftLint, wasmtime, cargo-php) stay pinned to CI's versions, because a different linter version gives different results.
 
-**Node's LTS policy, for the CI matrix:** CI tests the current LTS plus every LTS line still in maintenance. Today that's 26 (current) plus 22 and 24, which matches the defaults in `hyper-test-typescript.yml`, `hyper-build-native.yml` and `hyper-build-wasm.yml`. Node 22 reaches end of life on 2027-04-30.
+**Node's LTS policy, for the CI matrix:** CI tests the current LTS plus every LTS line still in maintenance. Today that's 26 (current) plus 22 and 24, which matches the defaults in `hyper-test-typescript.yml` and `hyper-build-wasm.yml`. Node 22 reaches end of life on 2027-04-30.
 
 - **Left out on purpose:** Android NDK (no aarch64 Linux host build), emsdk and the .NET `wasm-tools` workload (add only when working on the Emscripten target), GraalVM, Mono, floor versions other than the fixed ones above (CI matrix), `cargo no-panic` (needs GNU ld, which Debian has; add when wanted).
 

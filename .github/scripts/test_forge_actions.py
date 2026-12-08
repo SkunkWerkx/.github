@@ -10,6 +10,7 @@ import tempfile
 import unittest
 
 import yaml_lite
+import workflow_steps
 
 ACTIONS = Path(__file__).resolve().parents[1] / 'actions'
 RELEASE_ACTIONS = ('release-identity', 'release-guard', 'pack-gems', 'pack-npm', 'pack-r', 'verify-wheels',
@@ -27,7 +28,7 @@ class ActionFileTests(unittest.TestCase):
     def test_every_action_is_composite_with_a_shell_on_every_run_step(self):
         for path in self.actions():
             with self.subTest(action=path.parent.name):
-                action = yaml_lite.load(path.read_text())
+                action = workflow_steps.workflow(path)
                 self.assertEqual(action['runs']['using'], 'composite')
                 self.assertTrue(action.get('description'))
                 for step in action['runs']['steps']:
@@ -40,7 +41,7 @@ class ActionFileTests(unittest.TestCase):
 
     def test_every_uses_is_sha_pinned_or_a_forge_local_action(self):
         for path in self.actions():
-            for ref in re.findall(r'^\s*(?:- )?uses:\s*(\S+)', path.read_text(), re.M):
+            for ref in re.findall(r'^\s*(?:- )?uses:\s*(\S+)', workflow_steps.text(path), re.M):
                 with self.subTest(action=path.parent.name, ref=ref):
                     if ref.startswith('./'):
                         self.assertRegex(ref, r'^\./\.hyperforge/\.github/actions/[\w-]+$')
@@ -50,7 +51,7 @@ class ActionFileTests(unittest.TestCase):
 
     def test_release_actions_exist_and_find_forge_scripts_through_action_path_or_identity(self):
         for name in RELEASE_ACTIONS:
-            text = (ACTIONS / name / 'action.yml').read_text()
+            text = workflow_steps.text(ACTIONS / name / 'action.yml')
             with self.subTest(action=name):
                 if name == 'release-identity':
                     self.assertIn('FORGE_SCRIPTS: ${{ github.action_path }}/../../scripts', text)
@@ -62,8 +63,8 @@ class ActionFileTests(unittest.TestCase):
                 self.assertNotIn('${{ vars.', text, 'vars are unavailable inside an action; take an input')
 
     def test_release_identity_defaults_to_the_running_release_workflow(self):
-        text = (ACTIONS / 'release-identity' / 'action.yml').read_text()
-        action = yaml_lite.load(text)
+        text = workflow_steps.text(ACTIONS / 'release-identity' / 'action.yml')
+        action = workflow_steps.workflow(ACTIONS / 'release-identity' / 'action.yml')
         self.assertEqual(action['inputs']['package_run_id']['default'], '${{ github.run_id }}')
         self.assertEqual(action['inputs']['package_workflow']['default'], '.github/workflows/release.yml')
         self.assertFalse(action['inputs']['package_run_id'].get('required', False))
@@ -82,9 +83,9 @@ EMPTINESS_GATE = re.compile(r"^(inputs\.[\w-]+) (==|!=) ''$")
 def step_sequences():
     """(label, steps) for every composite action and every job of every reusable workflow."""
     for path in sorted(ACTIONS.glob('*/action.yml')):
-        yield path.parent.name, yaml_lite.load(path.read_text())['runs']['steps']
+        yield path.parent.name, workflow_steps.workflow(path)['runs']['steps']
     for path in sorted(WORKFLOWS.glob('*.yml')):
-        for name, job in yaml_lite.load(path.read_text())['jobs'].items():
+        for name, job in workflow_steps.workflow(path)['jobs'].items():
             if 'steps' in job:
                 yield f'{path.name}:{name}', job['steps']
 
@@ -163,7 +164,7 @@ class StepHandoffTests(unittest.TestCase):
 
 class ReleaseGateTests(unittest.TestCase):
     def steps(self, name):
-        return yaml_lite.load((ACTIONS / name / 'action.yml').read_text())['runs']['steps']
+        return workflow_steps.workflow(ACTIONS / name / 'action.yml')['runs']['steps']
 
     def test_gate_attests_every_file_from_the_inventory_with_the_release_predicate(self):
         steps = {s.get('name'): s for s in self.steps('release-gate')}
@@ -229,8 +230,8 @@ class ReleaseGateTests(unittest.TestCase):
     def test_release_prepare_builds_attests_and_preserves_without_the_release_attestation(self):
         # The release train's act one: ci.yml at A builds the inventory, attests it and preserves
         # release-packages in its own run. The release attestation over every file is the tag's.
-        text = (ACTIONS / 'release-prepare' / 'action.yml').read_text()
-        steps = yaml_lite.load(text)['runs']['steps']
+        text = workflow_steps.text(ACTIONS / 'release-prepare' / 'action.yml')
+        steps = workflow_steps.workflow(ACTIONS / 'release-prepare' / 'action.yml')['runs']['steps']
         identity = next(s for s in steps if s.get('uses', '').endswith('actions/release-identity'))
         self.assertEqual(identity['with']['package_workflow'], '.github/workflows/ci.yml')
         self.assertEqual(identity['with']['package_run_id'], '${{ inputs.ci_run_id }}')
@@ -253,30 +254,30 @@ class ReleaseGateTests(unittest.TestCase):
     def test_stage_release_commits_package_swift_alone_with_the_three_trailers(self):
         # The train's B: the run's own attested zips are written into Package.swift and committed
         # on master with the trailers tag-guard reads back. No wait, no other run's artifacts.
-        text = (ACTIONS / 'stage-release' / 'action.yml').read_text()
+        text = workflow_steps.text(ACTIONS / 'stage-release' / 'action.yml')
         for needle in ('release_guard.py" master', 'name: swift-release-assets', '--signer-repo SkunkWerkx/.github',
                        'swift_release.py" stage --assets', 'git add Package.swift', 'release_guard.py" index',
                        'Release-Source-SHA: $SOURCE_SHA', 'Release-CI-Run-ID: $RUN_ID', 'Release-Forge-SHA: $FORGE_SHA',
                        'git push origin HEAD:master', 'SWIFT_REMOTE" = true'):
             with self.subTest(needle=needle):
                 self.assertIn(needle, text)
-        self.assertNotIn('STATIC_TREES', text)     # consumers that commit a tree stay on hyper-stage-natives.yml
+        self.assertNotIn('STATIC_TREES', text)     # the Forge stages no committed native tree
         self.assertNotIn('run-id:', text)
         self.assertNotIn('RUN_WAIT_SECONDS', text)  # the run is this one; nothing to wait for
 
     def test_tag_guard_takes_no_overrides_and_binds_the_ci_run_as_the_package_run(self):
-        action = yaml_lite.load((ACTIONS / 'tag-guard' / 'action.yml').read_text())
+        action = workflow_steps.workflow(ACTIONS / 'tag-guard' / 'action.yml')
         self.assertEqual(set(action['inputs']), {'forge_sha', 'token'})
         self.assertEqual(set(action['outputs']), {'run_id', 'source_sha', 'version', 'packing_forge_sha'})
-        text = (ACTIONS / 'tag-guard' / 'action.yml').read_text()
+        text = workflow_steps.text(ACTIONS / 'tag-guard' / 'action.yml')
         self.assertIn('release_guard.py" tag', text)
         self.assertIn('package_workflow: .github/workflows/ci.yml', text)
         self.assertIn('release_inventory.py" run', text)
         self.assertNotIn('download-artifact', text)   # the guard reads git and the API; the gate downloads
 
     def test_tag_gate_verifies_the_preserved_run_before_attesting_from_the_tag_and_never_packs(self):
-        text = (ACTIONS / 'tag-gate' / 'action.yml').read_text()
-        steps = yaml_lite.load(text)['runs']['steps']
+        text = workflow_steps.text(ACTIONS / 'tag-gate' / 'action.yml')
+        steps = workflow_steps.workflow(ACTIONS / 'tag-gate' / 'action.yml')['runs']['steps']
         order = [text.index(n) for n in ('name: release-packages', 'release_inventory.py" prepared --workspace .',
                                          'release_guard.py" swift-assets', 'release_guard.py" forge-ancestry',
                                          'checksums --output release-checksums.txt', 'uses: actions/attest@',
@@ -300,7 +301,7 @@ class ReleaseGateTests(unittest.TestCase):
     def test_gate_takes_npm_and_cran_packages_only_when_asked(self):
         # Off by default: HyperCast and HyperTabular ship neither, and their gates must not
         # change. On, each lands under its inventory group on the fresh path only.
-        action = yaml_lite.load((ACTIONS / 'release-gate' / 'action.yml').read_text())
+        action = workflow_steps.workflow(ACTIONS / 'release-gate' / 'action.yml')
         for flag, artifact, group in (('npm_packages', 'npm-packages', 'npm'),
                                       ('cran_packages', 'cran-packages', 'cran')):
             with self.subTest(artifact=artifact):
@@ -337,7 +338,7 @@ class ReleaseGateTests(unittest.TestCase):
     def test_pypi_action_prepares_and_leaves_the_upload_to_the_caller(self):
         # pypa/gh-action-pypi-publish nested in a composite action looks for its image at
         # ghcr.io/<consumer>:<tag> (actions/runner#2473): both v1.0.0 uploads failed that way.
-        action = yaml_lite.load((ACTIONS / 'publish-pypi' / 'action.yml').read_text())
+        action = workflow_steps.workflow(ACTIONS / 'publish-pypi' / 'action.yml')
         steps = action['runs']['steps']
         self.assertFalse([s for s in steps if 'pypa/' in s.get('uses', '')])
         self.assertNotIn('publish', action['inputs'])
@@ -357,7 +358,7 @@ class ReleaseGateTests(unittest.TestCase):
         workflows = ACTIONS.parent / 'workflows'
         for name, step in (('hyper-publish-crate.yml', 'Publish the preserved crate request'),
                            ('hyper-publish-maven.yml', 'Publish the preserved Central bundle')):
-            text = (workflows / name).read_text()
+            text = workflow_steps.text(workflows / name)
             with self.subTest(workflow=name):
                 self.assertRegex(text, r'      publish:\n(?:        .*\n)*?        type: boolean\n        default: true')
                 tail = text.split(f'      - name: {step}\n', 1)[1]
@@ -367,7 +368,7 @@ class ReleaseGateTests(unittest.TestCase):
 
 class NpmAndCranActionTests(unittest.TestCase):
     def action(self, name):
-        return yaml_lite.load((ACTIONS / name / 'action.yml').read_text())
+        return workflow_steps.workflow(ACTIONS / name / 'action.yml')
 
     def steps(self, name):
         return self.action(name)['runs']['steps']
@@ -480,7 +481,7 @@ class NpmAndCranActionTests(unittest.TestCase):
                       steps['Verify every public npm package matches the prepared bytes']['run'])
         # npm exchanges the OIDC token itself; there is no credentials action to call.
         self.assertFalse([s for s in self.steps('publish-npm') if 'credentials' in s.get('uses', '')])
-        self.assertNotIn('NODE_AUTH_TOKEN', (ACTIONS / 'publish-npm' / 'action.yml').read_text())
+        self.assertNotIn('NODE_AUTH_TOKEN', workflow_steps.text(ACTIONS / 'publish-npm' / 'action.yml'))
 
     def publish_order(self, present):
         run = next(s for s in self.steps('publish-npm')
@@ -498,7 +499,7 @@ class NpmAndCranActionTests(unittest.TestCase):
                                     env={**os.environ, 'PATH': f"{work / 'bin'}:{os.environ['PATH']}",
                                          'NPM_LOG': str(work / 'log'), 'CRATE': 'hyperuuid',
                                          'VERSION': '1.2.3'})
-            log = (work / 'log').read_text().splitlines() if (work / 'log').exists() else []
+            log = workflow_steps.text(work / 'log').splitlines() if (work / 'log').exists() else []
             return result.returncode, log
 
     def test_publish_npm_pushes_every_platform_package_before_the_root(self):
@@ -536,7 +537,7 @@ class NpmAndCranActionTests(unittest.TestCase):
 class VerifyWheelsTests(unittest.TestCase):
     """The step that holds the preparation run's wheels and sdist to what hyper.json expects."""
     def step(self):
-        action = yaml_lite.load((ACTIONS / 'verify-wheels/action.yml').read_text())
+        action = workflow_steps.workflow(ACTIONS / 'verify-wheels/action.yml')
         return action, next(s for s in action['runs']['steps'] if s.get('name', '').startswith('Verify the wheels'))
 
     def run_step(self, files, sdist):
@@ -563,7 +564,7 @@ class VerifyWheelsTests(unittest.TestCase):
                'FORGE_SCRIPTS': str(Path(__file__).resolve().parent), 'GH_TOKEN': 't',
                'SOURCE_SHA': 'a' * 40, 'RUN_ID': '1', 'GITHUB_REPOSITORY': 'SkunkWerkx/HyperCast'}
         result = subprocess.run(['bash', '-c', step['run']], cwd=root, env=env, capture_output=True, text=True)
-        logged = log.read_text().splitlines() if log.exists() else []
+        logged = workflow_steps.text(log).splitlines() if log.exists() else []
         return result, logged
 
     def wheels(self, count=17):
@@ -596,7 +597,7 @@ class PrepareMavenPackageJniTests(unittest.TestCase):
     """The JNI libraries are staged and checked in the jar only when `jni` is 'true'."""
 
     def test_prepare_maven_package_stages_and_checks_jni(self):
-        action = yaml_lite.load((ACTIONS / 'prepare-maven-package' / 'action.yml').read_text())
+        action = workflow_steps.workflow(ACTIONS / 'prepare-maven-package' / 'action.yml')
         self.assertEqual(action['inputs']['jni']['default'], 'false')
         self.assertIs(action['inputs']['jni']['required'], False)
         steps = action['runs']['steps']
@@ -618,8 +619,8 @@ class PrepareMavenPackageJniTests(unittest.TestCase):
         self.assertLess(steps.index(next(s for s in steps if 'publishMavenPublication' in s.get('run', ''))),
                         steps.index(check))
         for name in ('hyper-pack-maven.yml', 'hyper-publish-maven.yml'):
-            text = (ACTIONS.parent / 'workflows' / name).read_text()
-            workflow = yaml_lite.load(text)
+            text = workflow_steps.text(ACTIONS.parent / 'workflows' / name)
+            workflow = workflow_steps.workflow(ACTIONS.parent / 'workflows' / name)
             with self.subTest(workflow=name):
                 spec = workflow['on']['workflow_call']['inputs']['java_jni']
                 self.assertIs(spec['default'], False)
@@ -637,7 +638,7 @@ class MuslNativeTests(unittest.TestCase):
     leg takes the core from hyper-core.yml's `native-<rid>` and must not produce a second."""
 
     def test_musl_native_core_false_builds_only_the_jni_shim(self):
-        action = yaml_lite.load((ACTIONS / 'musl-native/action.yml').read_text())
+        action = workflow_steps.workflow(ACTIONS / 'musl-native/action.yml')
         self.assertEqual(action['inputs']['core']['default'], 'true')
         steps = action['runs']['steps']
         build = next(s for s in steps if 'build-musl.sh' in (s.get('run') or ''))
@@ -649,7 +650,7 @@ class MuslNativeTests(unittest.TestCase):
         self.assertIn("inputs.core == 'true'", core_attest['if'])
         jni_upload = next(s for s in uploads if s['with']['name'] == 'jni-${{ inputs.rid }}')
         self.assertNotIn('inputs.core', jni_upload['if'])
-        script = (ACTIONS / 'musl-native/build-musl.sh').read_text()
+        script = workflow_steps.text(ACTIONS / 'musl-native/build-musl.sh')
         self.assertIn('core=${CORE:-true}', script)
         self.assertIn('if [ "$CORE" = true ]', script)
 
@@ -670,7 +671,7 @@ class MuslSuiteTests(unittest.TestCase):
             env = {**os.environ, 'PATH': f"{root / 'bin'}:{os.environ['PATH']}", 'DOCKER_LOG': str(root / 'docker.log')}
             run = subprocess.run(['bash', str(ACTIONS / 'musl-suite/suite-musl.sh'), binding, 'crate', 'linux-musl-x64',
                                   str(root / 'repo'), str(root / lib_dir)], env=env, capture_output=True, text=True)
-            log = (root / 'docker.log').read_text() if (root / 'docker.log').exists() else ''
+            log = workflow_steps.text(root / 'docker.log') if (root / 'docker.log').exists() else ''
             return run, log
 
     def test_go_runs_without_a_musl_library(self):

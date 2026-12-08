@@ -17,7 +17,7 @@ description: >
 
 inputs:
   leg:
-    description: "This leg, `<workflow>:<job>[:<rid>][:key=value...]`: the calling Forge workflow's file name, the job, the matrix rid, and the matrix values that choose artifacts (`abi=`, `minor=`, `shard=`; companion_map.parse_leg)"
+    description: "This leg, `<workflow>:<job>[:<rid>][:key=value...]`: the calling Forge workflow's file name, the job, the matrix rid, and the matrix values that choose artifacts (`abi=`, `minor=`, `ts=`; companion_map.parse_leg)"
     required: true
   ecosystems:
     description: "Space-separated ecosystems to wire in place of the leg's own (companion_map.ecosystems_for); empty takes the leg's. A job whose suites need toolchains that can't all be on PATH at once fetches once per pass, each naming its ecosystems, together the leg's: a later pass keeps what an earlier one wired"

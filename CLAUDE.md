@@ -99,23 +99,19 @@ it (the Blazor check skips with it); the WASI, Rust browser and Go wasm jobs run
 
 ## The per-binding family: a consumer's PR board
 
-`hyper-build-native.yml` runs every binding in one job per leg. A consumer that wants to
-run only what a pull request touched calls the family below instead, one reusable workflow
-per concern, and gates each call on its own change detection; the Forge has no opinion on
-the gating, only on what each workflow does. All three consumers run it; the old
-workflows have no caller left; the two families share the composites and the
-artifact names, so a consumer can run one or the other, never both at once (two producers of
-`native-<rid>` fail the upload).
+A consumer runs only what a pull request touched by calling the family below, one reusable
+workflow per concern, and gating each call on its own change detection; the Forge has no
+opinion on the gating, only on what each workflow does. All three consumers run it. Each
+artifact name has one producer (two producers of `native-<rid>` fail the upload).
 
 - `hyper-core.yml` (inputs `mode`, `crate`, `project`, `osx_x64`, `musl`, `static_libs`,
   `attest_native`, `c_smoke`): the core on the seven RIDs, `cargo cdylib`, the crate's suite,
   the glibc floor, the cdylib's exports against the C ABI and, with `c_smoke`, the C archive
   assembled from the leg's own libraries and the consumer's `c/smoke/` built against it.
   Uploads `native-<rid>`, osx-x64 in release mode only; attests in release mode.
-- `hyper-core-checks.yml`: `hyper-check-core.yml`'s source-level checks (fmt, clippy, the
+- `hyper-core-checks.yml`: the core's source-level checks (the
   ABI parity, release-check, the corpus oracle, semver, the MSRV, no_std, no-panic, big-endian,
-  wasmtime, actionlint, and `c_lint`'s clang-format and shellcheck over `c/smoke/` and the
-  C++ header) in one job on three hosts (ubuntu x64 and arm64, Windows x64); the x64-only
+  wasmtime) in one job on three hosts (ubuntu x64 and arm64, Windows x64); the x64-only
   steps carry `matrix.arch == 'x64'`. No binding lint lives here.
 - A binding's lint is not a job. Each `hyper-test-<binding>.yml` (PHP's is
   `hyper-build-php-extension.yml`) takes `lint`, false by default, and runs the formatter and linter
@@ -137,8 +133,20 @@ artifact names, so a consumer can run one or the other, never both at once (two 
   it loads: `native-<rid>` for the bindings that load the shared library, `static-libs` for
   the ones that link it, nothing for Python, TypeScript, R and Go. Java's musl legs build the
   JNI shim alone through `musl-native` with `core: "false"`. The binding inputs are
-  `hyper-build-native.yml`'s, toggles on by default; there is no `rids` input. Uploads are
-  the old leg's (`aot-report-<rid>`, `jni-<rid>`, `node-<rid>`, `ruby-native-<rid>-<abi>`).
+  one vocabulary across the family (`test_hyper_test_bindings.py` holds each name to its type
+  and default), toggles on by default; there is no `rids` input. Uploads are
+  `aot-report-<rid>`, `jni-<rid>`, `node-<rid>` and `ruby-native-<rid>-<abi>`.
+- A desktop leg's steps are not in its workflow. `hyper-core.yml`'s `core` job and each
+  `hyper-test-<binding>.yml`'s `test` job check out, download what the leg loads, and call one
+  composite action, `suite-<name>` (core, csharp, go, java, python, r, ruby, swift,
+  typescript), which holds the toolchain, the companion fetch, the lint, the build and the
+  suite, so that a second caller can run the same steps. In a suite every input is a string: a
+  workflow's boolean is compared (`inputs.lint == 'true'`), never read as a truth value, where
+  `'false'` is true. The tests read a job through `workflow_steps.py`, which puts a suite's
+  steps back where the call is, in the calling job's words (`matrix.rid`, `inputs.lint`), so a
+  step is found by its `- name:` wherever it lives; `test_workflow_steps.py` holds the rules
+  that make that reading sound. Load a workflow in a test with `workflow_steps.workflow` or
+  `.text`, never `yaml_lite.load` on its text: that sees one `uses:` where the steps were.
 - `hyper-test-c.yml` gains `smokes` and `lint` (both default true): the board passes false
   for both, since `hyper-core.yml` smokes each archive on the leg that built it and
   `hyper-core-checks.yml` lints the consumers; `pack` alone runs.
@@ -194,17 +202,9 @@ Drop that branch, with its tests, once every consumer's master and pin carry `bu
 
 ## Fail fast: the newest binding runs first
 
-This rule is `hyper-build-native.yml`'s alone: the per-binding family has nothing to order,
-since each binding is its own job.
-
-In `hyper-build-native.yml` the bindings run in one job per leg, in order, and the order is
-newest first: a binding's steps go immediately after the Rust compile steps (core, test
-suite, artifact, static libraries), ahead of every binding that has already shipped, in the
-desktop job and in the musl job's suite list alike. The newest code is where a run fails, and
-a failure in the first minutes lets the owner cancel the rest of the tree and re-run instead
-of waiting on forty minutes of suites that were going to pass. When a binding has been
-through a release, the next new one goes in front of it. Order a toolchain's PATH edits with
-this in mind: setup-r keeps Rtools off PATH (`windows-path-include-rtools: false`) because
+The rule has no workflow to apply to at present: each binding is its own job. It applies to
+any job that runs several bindings in sequence. Order a toolchain's PATH edits with
+later steps in mind: setup-r keeps Rtools off PATH (`windows-path-include-rtools: false`) because
 on Windows its MSYS `usr/bin` would otherwise lead PATH for every later step, and GNU tar
 there broke setup-dotnet's extraction.
 
@@ -220,9 +220,8 @@ there broke setup-dotnet's extraction.
   ignored there and refreshed by hand to the head of its `stable` branch. A Dependabot PR
   only runs `validate.yml`; the consumers' next runs are where it proves itself.
 - Every binding's tool pin (ruff, revive, SwiftLint, PHP, Ruby, JDK, actionlint, wasmtime)
-  lives in `hyper-check-core.yml`, and again in the `hyper-test-<binding>.yml` and
-  `hyper-core-checks.yml` it was split into, the same values; bump both families together
-  until the old one goes. `validate.yml` repeats the actionlint pin for the Forge itself. wasmtime is a release tarball checked against its SHA-256; Dependabot does not
+  lives in the `hyper-test-<binding>.yml` that uses it or in `hyper-core-checks.yml`; a pin
+  that appears in two of them carries the same value in both. `validate.yml` repeats the actionlint pin for the Forge itself. wasmtime is a release tarball checked against its SHA-256; Dependabot does not
   see it, so its version and checksum are bumped together by hand.
 
 ## Writing docs here

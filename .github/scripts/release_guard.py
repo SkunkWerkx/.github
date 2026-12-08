@@ -1,6 +1,6 @@
 """The release's A (build source) -> B (staged bytes) checks. No rebuilding.
 
-Only the generated paths already staged by the consumer's stage-native-binaries workflow may
+Only the generated paths already staged at B (the stage-release action) may
 change between A and B, and, with `swift_remote`, the root Package.swift's three release lines
 (swift_release.py), which must name the Swift zips the CI run built. Build provenance names A; packages assembled by release.yml name B.
 Every path, name and target comes from the consumer's `.github/hyper.json` (`hyper_config`);
@@ -82,8 +82,8 @@ def validate_run(run, sha, run_id, repo, completed=True):
 def await_run(repo, sha, run_id, timeout=0, interval=20, sleep=time.sleep, clock=time.monotonic):
     """The run once it has completed, waiting up to `timeout` seconds; then the full check.
 
-    ci.yml's request-staging job dispatches staging from inside the run, so the run is still
-    in progress when staging starts. Everything but completion is checked on the first read,
+    For a staging dispatched from inside the run it stages, which is still in progress when
+    staging starts. Everything but completion is checked on the first read,
     so a wrong run fails at once instead of after the wait."""
     deadline = clock() + timeout
     while True:
@@ -99,8 +99,8 @@ def await_run(repo, sha, run_id, timeout=0, interval=20, sleep=time.sleep, clock
 def staged_as(repo, sha):
     """B when master is already preparation source A's staging commit, None while it is A.
 
-    Staging can be asked twice for one A: by ci.yml's request-staging job and, when a human
-    dispatched that run, by workflow_run as well, or by a second ci.yml run on A. The second
+    Staging can be asked twice for one A: by a dispatch from inside the run and by
+    workflow_run as well, or by a second ci.yml run on A. The second
     request finds B (A's only child, naming A as its source) and has nothing to do. Anything
     else on master fails exactly as before."""
     head = api(repo, 'commits/master')

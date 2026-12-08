@@ -30,7 +30,7 @@ on:
   workflow_call:
     inputs:
       crate:
-        description: "Lowercase core name (lib{crate}.so / {crate}.dll — matches hyper-build-native.yml's own artifact naming)"
+        description: "Lowercase core name (lib{crate}.so / {crate}.dll — matches hyper-core.yml's own artifact naming)"
         required: true
         type: string
       csproj_path:
@@ -42,17 +42,17 @@ on:
         required: true
         type: string
       musl:
-        description: "Also pack the linux-musl-x64 and linux-musl-arm64 libraries (hyper-build-native.yml's `musl` input, which must have been on for the source run)"
+        description: "Also pack the linux-musl-x64 and linux-musl-arm64 libraries (hyper-core.yml's `musl` input, which must have been on for the source run)"
         required: false
         type: boolean
         default: true
       android:
-        description: "Also pack the android-arm64 and android-x64 libraries a .NET for Android app loads out of its APK (hyper-build-native.yml's `android` input, which must have been on for the source run). Their Native AOT archives come with static_libs."
+        description: "Also pack the android-arm64 and android-x64 libraries a .NET for Android app loads out of its APK (hyper-build-android.yml, which the source run must have called). Their Native AOT archives come with static_libs."
         required: false
         type: boolean
         default: false
       static_libs:
-        description: "Also pack the static libraries a Native AOT publish links in (hyper-build-native.yml's `static_libs` input, which must have been on for the source run)"
+        description: "Also pack the static libraries a Native AOT publish links in (hyper-build-static.yml's `static-libs` artifact, which the source run must have built)"
         required: false
         type: boolean
         default: true
@@ -202,7 +202,7 @@ jobs:
           cp wasm-artifact/lib${{ inputs.crate }}.a "$native_dest/"
 
       # Every native about to go into the package, the browser-wasm archive included, must
-      # carry the build provenance hyper-build-native.yml / hyper-build-wasm.yml attested in
+      # carry the build provenance hyper-core.yml / hyper-build-wasm.yml attested in
       # the source run. --signer-repo for the reason the pack-gems action gives: the
       # attest steps live here in the forge.
       - name: Verify build provenance of every native about to be packed

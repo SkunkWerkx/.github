@@ -225,7 +225,7 @@ def inputs(cfg, artifacts):
 
 def pack(cfg, root, artifacts, out, skip=(), only=()):
     """Every C_RIDS archive but those in skip, or just those in only. A release skips none; a
-    pr-mode CI run skips osx-x64, whose library hyper-build-native.yml builds only in release
+    pr-mode CI run skips osx-x64, whose library hyper-core.yml builds only in release
     mode. A consumer's Apple mobile job packs its four archives with only, from static-libs
     alone, so it starts before the native legs finish: the same bytes pack-c packs."""
     if skip and only:

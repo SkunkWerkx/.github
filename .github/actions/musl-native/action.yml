@@ -2,7 +2,7 @@ name: musl — build, test, upload and attest the core for one linux-musl RID
 description: >
   Builds the core crate as a musl shared library inside an Alpine container, runs the
   crate's own test suite there, and uploads and attests the result as `native-{rid}` —
-  the same artifact shape hyper-build-native.yml's six other legs produce, so every
+  the same artifact shape hyper-core.yml's other legs produce, so every
   downstream packer picks it up by the name it already globs for.
 
 inputs:

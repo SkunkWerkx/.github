@@ -21,7 +21,7 @@ def dispatch(repo, sha):
     try:
         validate_run(api(repo, f'actions/runs/{run_id}'), sha, run_id, repo, completed=False)
     except ValueError:
-        # A branch race must not reach staging: a cancelled run never gets to request-staging.
+        # A branch race must not reach staging: a cancelled run never gets to stage-release.
         subprocess.run(['gh', 'run', 'cancel', run_id, '--repo', repo], check=True)
         raise
     if os.environ.get('GITHUB_OUTPUT'):

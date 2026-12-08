@@ -301,7 +301,7 @@ class NpmPackageTests(unittest.TestCase):
         self.assertEqual(len(manifest['optionalDependencies']), 8, 'the root still pins all eight')
 
     def test_pack_cli_skips_named_platforms_in_pr_mode_and_refuses_unknown_or_unlisted_gaps(self):
-        # PR-mode CI has no osx-x64 build (hyper-build-native skips it), so the pack takes the
+        # PR-mode CI has no osx-x64 build (hyper-test-typescript.yml skips it), so the pack takes the
         # rids to leave out by name, as c_package.py does; anything else missing still fails.
         shutil.rmtree(self.artifacts / 'node-osx-x64')
         code = npm_package.main(['pack', '--package', str(self.package), '--artifacts', str(self.artifacts),

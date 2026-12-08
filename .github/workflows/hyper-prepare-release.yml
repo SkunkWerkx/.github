@@ -132,7 +132,7 @@ jobs:
 
       # The Go core is translated from the crate, and the crate's version is baked into its
       # <crate>_version: after the bump, regenerate so the committed core reports the new
-      # one (hyper-check-core.yml's "The committed core is current" would otherwise fail the
+      # one (hyper-test-go.yml's "The committed core is current" would otherwise fail the
       # release-mode run). The generator's pinned toolchain is installed with the wasip1
       # target; `go generate` runs it.
       - uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7.1.0

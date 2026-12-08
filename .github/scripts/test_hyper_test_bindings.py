@@ -14,6 +14,7 @@ import unittest
 
 import companion_map
 import yaml_lite
+import workflow_steps
 
 WORKFLOWS = Path(__file__).resolve().parents[1] / 'workflows'
 BINDINGS = ['csharp', 'java', 'typescript', 'ruby', 'python', 'r', 'swift']
@@ -28,11 +29,39 @@ UPLOADS = {'csharp': {'aot-report-${{ matrix.rid }}'}, 'java': {'jni-${{ matrix.
            'swift': set()}
 RIDS = {'linux-x64', 'linux-arm64', 'osx-arm64', 'win-x64', 'win-arm64'}
 FORK_GUARD = 'github.event.pull_request.head.repo.full_name == github.repository'
+# The binding inputs' one vocabulary, name: (type, default); None is a required input. A binding
+# workflow declares a subset of it (and `lint`), with these types and defaults, so a caller's
+# `with:` block reads the same against every binding.
+BINDING_INPUTS = {
+    'mode': ('string', 'release'), 'project': ('string', None), 'crate': ('string', None),
+    'pure_env': ('string', None), 'csharp_test_project': ('string', None),
+    'csharp_runtimes_dir': ('string', ''), 'csharp_aot_project': ('string', ''),
+    'csharp_aot_frameworks': ('string', ''), 'csharp_extra_runtime': ('string', ''),
+    'attest_native': ('boolean', True), 'jdk_version': ('string', '25'),
+    'java_resources_dir': ('string', ''), 'java_jni': ('boolean', False), 'jdk_floor_version': ('string', ''),
+    'go': ('boolean', True), 'magnus': ('boolean', True), 'pyo3': ('boolean', True), 'csharp': ('boolean', True),
+    'java': ('boolean', True), 'swift': ('boolean', True), 'php': ('boolean', True), 'ruby': ('boolean', True),
+    'node': ('boolean', False), 'r': ('boolean', False), 'node_version': ('string', '26'),
+    'node_floor_versions': ('string', '22 24'), 'bun_version': ('string', 'latest'),
+    'r_version': ('string', 'release'), 'r_floor_version': ('string', 'oldrel'),
+    'ruby_version': ('string', '4.0'), 'ruby_compat_version': ('string', ''),
+    'python_version': ('string', '3.14'), 'python_freethreaded_version': ('string', '3.15t'),
+    'php_versions': ('string', '8.3 8.4 8.5'), 'swift_version': ('string', '6.4'),
+    'static_libs': ('boolean', True), 'musl': ('boolean', True), 'osx_x64': ('boolean', True),
+    'php_floor_version': ('string', '8.2'), 'ruby_floor_version': ('string', '3.3'),
+    'python_floor_version': ('string', '3.11'),
+}
+# Swift's static-SDK suite brought its own three when it was folded into hyper-test-swift.yml.
+SWIFT_STATIC_INPUTS = {'project': ('string', None), 'swift_version': ('string', '6.4'),
+                       'swift_floor_version': ('string', '6.2')}
+# A binding's own workflow runs it unless the caller says otherwise: the two toggles the
+# vocabulary lists as off are on in hyper-test-typescript.yml and hyper-test-r.yml.
+ON_BY_DEFAULT = {'node': True, 'r': True}
 
 
 def load(binding):
-    text = (WORKFLOWS / f'hyper-test-{binding}.yml').read_text()
-    return text, yaml_lite.load(text)
+    text = workflow_steps.text(WORKFLOWS / f'hyper-test-{binding}.yml')
+    return text, workflow_steps.workflow(WORKFLOWS / f'hyper-test-{binding}.yml')
 
 
 def downloads(job):
@@ -144,24 +173,28 @@ class TestBindingWorkflowTests(unittest.TestCase):
                     self.assertIn("inputs.mode != 'pr'", job['if'])
                     self.assertEqual(job['runs-on'], 'xcode-27')
 
-    def test_inputs_subset_of_native(self):
-        native = set(yaml_lite.load((WORKFLOWS / 'hyper-build-native.yml').read_text())['on']['workflow_call']['inputs'])
-        static = set(yaml_lite.load((WORKFLOWS / 'hyper-test-swift-static.yml').read_text())['on']['workflow_call']['inputs'])
+    def test_inputs_come_from_the_one_binding_vocabulary(self):
         for binding in BINDINGS:
             with self.subTest(binding=binding):
                 _, workflow = load(binding)
-                inputs = set(workflow['on']['workflow_call']['inputs'])
+                declared = workflow['on']['workflow_call']['inputs']
+                inputs = set(declared)
                 self.assertLessEqual({'mode', 'crate', 'project', 'attest_native'}, inputs)
-                allowed = native | {'lint'} | (static if binding == 'swift' else set())
+                allowed = set(BINDING_INPUTS) | {'lint'} | (set(SWIFT_STATIC_INPUTS) if binding == 'swift' else set())
                 self.assertLessEqual(inputs, allowed, inputs - allowed)
-                self.assertEqual(workflow['on']['workflow_call']['inputs']['mode']['default'], 'release')
+                self.assertEqual(declared['mode']['default'], 'release')
+                known = {**BINDING_INPUTS, **(SWIFT_STATIC_INPUTS if binding == 'swift' else {})}
+                for name in inputs - {'lint'}:
+                    kind, default = known[name]
+                    self.assertEqual(declared[name]['type'], kind, name)
+                    self.assertEqual(declared[name].get('default'), ON_BY_DEFAULT.get(name, default), name)
 
 
 class DevLoopStagingTests(unittest.TestCase):
-    """hyper-build-native.yml built the core in place, so a csproj or Gradle build that stages
-    from rust/target/release (the empty default of csharp_runtimes_dir and java_resources_dir)
-    found it there. These jobs only download it, so each desktop leg puts the download where
-    that default looks, unconditionally, before the suite."""
+    """A csproj or Gradle build stages the core from rust/target/release (the empty default of
+    csharp_runtimes_dir and java_resources_dir), where a build in place leaves it. These jobs
+    only download it, so each desktop leg puts the download where that default looks,
+    unconditionally, before the suite."""
 
     def test_csharp_and_java_stage_the_core_for_the_dev_loop_default(self):
         for binding, suite in (('csharp', 'dotnet test'), ('java', 'gradlew')):
@@ -229,7 +262,7 @@ class PullRequestLegs(unittest.TestCase):
 
     def jobs(self, name):
         path = Path(__file__).resolve().parent.parent / 'workflows' / f'{name}.yml'
-        return yaml_lite.load(path.read_text(encoding='utf-8'))['jobs']
+        return workflow_steps.workflow(path)['jobs']
 
     def test_the_main_job_runs_one_leg_on_a_pull_request(self):
         for name in self.FILES:

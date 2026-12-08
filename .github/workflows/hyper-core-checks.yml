@@ -1,11 +1,10 @@
 name: HyperForge — check the core
 
-# The core's static checks, one job on three hosts rather than hyper-check-core.yml's
-# these: the no_std and no-panic proofs, the export list held against every binding,
-# the corpus oracle, the MSRV, the SemVer check against the last
-# crates.io release, the crate's suite under wasmtime and on a big-endian target. The lint is the pull
-# request's, in hyper-core.yml. Each check runs on the
-# host its old job named (`matrix.arch`: x64 for all but two; the repository's own core
+# The core's static checks, one job on three hosts: the no_std and no-panic proofs, the export
+# list held against every binding, the corpus oracle, the MSRV, the SemVer check against the
+# last crates.io release, the crate's suite under wasmtime and on a big-endian target. The lint
+# is the pull request's, in hyper-core.yml. Each check runs on the host it needs
+# (`matrix.arch`: x64 for all but two; the repository's own core
 # checks and the extra-feature suite on x64 and arm64, the no-panic link on x64 and Windows),
 # soonest-failing first, so a formatting slip is red in the first minute. The binding lints
 # run in each binding's hyper-test-<binding>.yml ahead of its suite, on request, and the shared
@@ -135,8 +134,8 @@ jobs:
           path: .hyperforge
           persist-credentials: false
 
-      # One stable toolchain for every Linux check: the components and targets the old jobs
-      # installed one at a time. Windows runs only the no-panic link and takes a plain stable.
+      # One stable toolchain for every Linux check: the components and targets of all of them,
+      # installed once. Windows runs only the no-panic link and takes a plain stable.
       - uses: dtolnay/rust-toolchain@b725eda525362e7cf34af9a7243cac1e3f01a7ec # stable
         if: matrix.arch != 'win'
         with:

@@ -12,6 +12,8 @@ import tempfile
 import textwrap
 import unittest
 
+import workflow_steps
+
 SCRIPTS = Path(__file__).resolve().parent
 WORKFLOWS = Path(os.environ['FORGE_WORKFLOWS']) if 'FORGE_WORKFLOWS' in os.environ else Path(__file__).resolve().parents[1] / 'workflows'
 SHA = 'a' * 40
@@ -20,7 +22,7 @@ SHA = 'a' * 40
 def step(workflow, name, values):
     """Extract a step's script from a workflow, or from a composite action under actions/."""
     path = WORKFLOWS / workflow if '/' not in workflow else WORKFLOWS.parent / workflow
-    text = path.read_text()
+    text = workflow_steps.text(path)
     tail = re.split(rf'^ *- name: {re.escape(name)}\n', text, maxsplit=1, flags=re.M)[1]
     tail = re.split(r'^ *run: \|\n', tail, maxsplit=1, flags=re.M)[1]
     indent = len(tail) - len(tail.lstrip(' '))
@@ -91,7 +93,7 @@ with open('verified.log','a') as log: log.write(str(p)+'\\n')
         # On the release train the prepared package's build provenance names A, not the B the
         # publisher runs at; the publication receipts stay bound to B.
         for name, count in (('hyper-publish-crate.yml', 3), ('hyper-publish-maven.yml', 4)):
-            text = (WORKFLOWS / name).read_text()
+            text = workflow_steps.text(WORKFLOWS / name)
             with self.subTest(workflow=name):
                 self.assertRegex(text, r'\n      source_sha:\n(?:        .*\n)*        default: \$\{\{ github\.sha \}\}\n')
                 self.assertIn('--source-digest "${{ inputs.source_sha }}"', text)
@@ -102,7 +104,7 @@ with open('verified.log','a') as log: log.write(str(p)+'\\n')
         paths = [self.write(f'artifacts/native-{rid}/{lib(rid)}') for rid in RIDS]
         script = self.maven() + '\ntouch published'
         self.assertEqual(self.execute(script).returncode, 0)
-        self.assertEqual(len((self.root / 'verified.log').read_text().splitlines()), 8)
+        self.assertEqual(len(workflow_steps.text(self.root / 'verified.log').splitlines()), 8)
         for src in paths:
             rid = src.parent.name.removeprefix('native-')
             self.assertEqual((self.root / f'resources/native/{rid}/{src.name}').read_bytes(), src.read_bytes())
@@ -122,7 +124,7 @@ with open('verified.log','a') as log: log.write(str(p)+'\\n')
         script = step('hyper-pack-nuget.yml', 'Verify build provenance of every native about to be packed', {
             'inputs.runtimes_dir': 'csharp/runtimes', 'steps.source.outputs.sha': SHA}) + '\ntouch packed'
         self.assertEqual(self.execute(script).returncode, 0)
-        self.assertEqual(len((self.root / 'verified.log').read_text().splitlines()), 3)
+        self.assertEqual(len(workflow_steps.text(self.root / 'verified.log').splitlines()), 3)
         for src in files:
             (self.root / 'packed').unlink(missing_ok=True)
             src.write_text('wrong source')
@@ -134,7 +136,7 @@ with open('verified.log','a') as log: log.write(str(p)+'\\n')
         for workflow in ('hyper-pack-nuget.yml', MAVEN_ACTION):
             script = step(workflow, "Resolve the reused artifacts' source SHA", {})
             self.assertEqual(self.execute(script).returncode, 0)
-            self.assertIn(f'sha={SHA}', (self.root / 'outputs').read_text())
+            self.assertIn(f'sha={SHA}', workflow_steps.text(self.root / 'outputs'))
             self.env['RUN_SHA'] = 'null'
             self.assertNotEqual(self.execute(script).returncode, 0)
             self.env.pop('RUN_SHA')

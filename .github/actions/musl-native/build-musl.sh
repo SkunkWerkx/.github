@@ -84,7 +84,8 @@ docker run --rm "${platform_args[@]}" \
     echo "GROUP ( $(gcc -print-file-name=libgcc_eh.a) $(gcc -print-file-name=libgcc.a) )" > /unwind/libgcc_s.so
     export RUSTFLAGS="-C target-feature=-crt-static -L native=/unwind"
 
-    # The cdylib alias from the crate itself, as in hyper-build-native.yml (its comment has why).
+    # The crate's own `cargo cdylib` alias, as in hyper-core.yml: how the library is built is
+    # the crate's call, and its manifest lists only the rlib.
     if [ "$CORE" = true ]; then
       cargo cdylib
       cargo test --release

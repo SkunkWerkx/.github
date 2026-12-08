@@ -1,19 +1,29 @@
 """Shape contracts for hyper-core-checks.yml: the core's static checks on three hosts, one job.
 
-Every check hyper-check-core.yml ran as a job of its own runs here as a step, on the host its
-old job named (`matrix.arch`: x64, arm64 or win), soonest-failing first; the binding lints
-run in hyper-test-<binding>.yml ahead of its suite and the cdylib legs in hyper-core.yml.
+Every check runs here as a step, on the host it needs (`matrix.arch`: x64, arm64 or win),
+soonest-failing first; the binding lints run in hyper-test-<binding>.yml ahead of its suite
+and the cdylib legs in hyper-core.yml.
 """
 from pathlib import Path
 import re
 import unittest
 
 import yaml_lite
+import workflow_steps
 
 WORKFLOWS = Path(__file__).resolve().parents[1] / 'workflows'
 BINDING_LINTS = {'cdylib', 'lint_go', 'lint_python', 'lint_node', 'lint_java_jni', 'lint_r', 'lint_php',
                  'lint_ruby', 'lint_swift', 'format_csharp', 'format_java', 'format_swift'}
 CORE_LINTS = {'lint_rust', 'clippy_targets', 'actionlint'}  # the PR leg's, in hyper-core.yml
+# The checks' inputs, name: (type, default). no_panic_canary is pinned by its own test.
+INPUTS = {
+    'no_std': ('boolean', True), 'no_std_rustflags': ('string', ''), 'no_panic': ('boolean', True),
+    'no_panic_command': ('string', 'cargo build --release --example no_panic --features no-panic'),
+    'no_panic_runners': ('string', None), 'core_script': ('string', ''), 'extra_features': ('string', ''),
+    'exports': ('boolean', True), 'release_checks': ('boolean', True), 'corpus_oracle': ('string', 'corpus/oracle.py'),
+    'wasi_tests': ('boolean', True), 'msrv': ('boolean', True), 'semver': ('boolean', True),
+    'python_version': ('string', '3.14'), 'swift_version': ('string', '6.4'), 'big_endian': ('string', ''),
+}
 BINDING_WORDS = ('Go', 'Java', 'JNI', 'TypeScript', 'Node', 'Bun', 'R CMD', 'Python', 'C#', 'Swift', 'Ruby', 'PHP')
 ORDER = ["declares exactly the core's C ABI", 'corpus', 'semver',
          'rust-version', 'no_std', 'no panic path', 'the canary panics', 'big-endian', 'wasm32-wasip1 under wasmtime']
@@ -23,8 +33,8 @@ class CoreChecksWorkflowTests(unittest.TestCase):
     PATH = WORKFLOWS / 'hyper-core-checks.yml'
 
     def setUp(self):
-        self.text = self.PATH.read_text()
-        self.workflow = yaml_lite.load(self.text)
+        self.text = workflow_steps.text(self.PATH)
+        self.workflow = workflow_steps.workflow(self.PATH)
         self.job = self.workflow['jobs']['checks']
         self.steps = self.job['steps']
 
@@ -34,13 +44,14 @@ class CoreChecksWorkflowTests(unittest.TestCase):
     def test_semver_reads_crates_io_without_colour(self):
         # dtolnay/rust-toolchain sets CARGO_TERM_COLOR=always; coloured `cargo search` output
         # never matches the sed that reads the published version, which turned HyperCast's real
-        # semver break into "cannot read the published version". Both workflows that read it
-        # pass --color never.
-        for path in (self.PATH, WORKFLOWS / 'hyper-check-core.yml'):
+        # semver break into "cannot read the published version". The one workflow that reads
+        # it passes --color never, and no other workflow reads it at all.
+        for path in sorted(WORKFLOWS.glob('*.yml')):
             with self.subTest(workflow=path.name):
-                searches = re.findall(r'\$\(cargo search[^|]*\|', path.read_text())
-                self.assertEqual(len(searches), 1)
-                self.assertIn('--color never', searches[0])
+                searches = re.findall(r'\$\(cargo search[^|]*\|', workflow_steps.text(path))
+                self.assertEqual(len(searches), 1 if path == self.PATH else 0)
+                for search in searches:
+                    self.assertIn('--color never', search)
 
     def test_big_endian_control_reads_the_consumers_vector(self):
         # HyperUuid's sql_order vector was hard-coded here, so every other crate's big-endian
@@ -98,15 +109,15 @@ class CoreChecksWorkflowTests(unittest.TestCase):
             for word in BINDING_WORDS:
                 self.assertNotIn(word, step.get('name', ''), step.get('name'))
 
-    def test_inputs_are_check_cores_minus_every_lint(self):
-        old = yaml_lite.load((WORKFLOWS / 'hyper-check-core.yml').read_text())['on']['workflow_call']['inputs']
+    def test_inputs_keep_their_types_and_defaults(self):
         new = self.workflow['on']['workflow_call']['inputs']
-        self.assertEqual(set(new), (set(old) - BINDING_LINTS - CORE_LINTS) | {'no_panic_canary'})
-        for name in set(old) - BINDING_LINTS - CORE_LINTS:
+        self.assertEqual(set(new), set(INPUTS) | {'no_panic_canary'})
+        self.assertFalse(set(new) & (BINDING_LINTS | CORE_LINTS))
+        for name, (kind, default) in INPUTS.items():
             with self.subTest(input=name):
-                self.assertEqual(new[name]['type'], old[name]['type'])
-                if name != 'no_panic_runners':
-                    self.assertEqual(new[name]['default'], old[name]['default'])
+                self.assertEqual(new[name]['type'], kind)
+                if name != 'no_panic_runners':  # test_host_specific_checks_keep_their_hosts pins it
+                    self.assertEqual(new[name]['default'], default)
 
     def test_no_panic_canary_is_opt_in(self):
         # Off unless a crate names its canary: HyperUuid runs as before, HyperCast proves its

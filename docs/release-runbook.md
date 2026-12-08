@@ -38,15 +38,13 @@ first one `release.yml` publishes through Trusted Publishing, and it carries npm
    `branch:`, which SwiftPM would refuse to every consumer. Merge to master. Dispatch
    `prepare-release.yml` with the bare version. Unchanged version files still dispatch the
    full release-mode CI on A.
-2. Once every job of A's release-mode CI run is green, its last job (`request-staging`)
-   dispatches `stage-native-binaries.yml` with the run's id: GitHub raises no `workflow_run`
-   for a run `prepare-release.yml` started with a `GITHUB_TOKEN`. Staging waits for the run to
-   complete, then commits the verified natives as B. A CI run a human dispatched also raises
-   `workflow_run`; whichever request comes second finds A staged and is skipped with a notice.
-   If no staging run appears, dispatch it by hand:
-   `gh workflow run stage-native-binaries.yml --ref master -f head_sha=<A>`.
+2. Once every other job of A's release-mode CI run is green, its `stage-release` job (the
+   `stage-release` action, in the run itself) verifies the run's Swift zips and commits B on
+   master; "The release train" below has the run's tail. The Forge has no staging workflow
+   for a consumer that commits a native tree: `stage-release` refuses one without
+   `swift_remote`.
    Inspect B: `Release-Source-SHA`, `Release-CI-Run-ID`, `Release-Forge-SHA`, the digest
-   listing, a diff touching only committed payloads, and a green staging run. If master
+   listing, a diff touching only the root `Package.swift`, and a green `stage-release` job. If master
    advanced beyond A for any other reason, prepare again. Run CodeQL on B and tag only once
    it is green.
 3. Create the root `vX.Y.Z` tag at B (annotated and signed). **The tag run prepares and
@@ -89,7 +87,7 @@ inside the native matrix; the publication gate takes every `php-ext-<rid>-<minor
 
 ## The release train
 
-HyperUuid and HyperCast run this flow; HyperTabular stays on the one above until it moves.
+All three consumers run this flow.
 It is the same release in two acts, with the packing, the inventory, CodeQL and B moved into
 the preparation run, so the tag run only signs and publishes what that run preserved.
 
@@ -384,7 +382,7 @@ elsewhere or conflicting public bytes require reconciliation, not an override.
 
 The Forge's `validate.yml` runs the Python contract tests (the inventory, the guard, the
 notes, the actions' lint and gates) and actionlint. Each consumer's PR CI runs its own
-release-guard tests through `hyper-check-core.yml`, and its workflow contract tests hold its
+release-guard tests through `hyper-core-checks.yml` (`release_checks`), and its workflow contract tests hold its
 thin `release.yml` to the gates. See [CI timing baseline](ci-timing-baseline.md) for the
 measured historical waits and the command to measure a subsequent run. Local checks do not
 establish successful platform builds or live registry behavior; the next release-mode CI

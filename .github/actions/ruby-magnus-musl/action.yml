@@ -5,7 +5,7 @@ description: >
   through it on a bare copy of the image, and it is uploaded as ruby-native-{rid}-{abi} — the
   name ruby-magnus gives every other platform's, so a caller's release.yml packs the
   x86_64-linux-musl and aarch64-linux-musl platform gems by the pattern it already downloads.
-  hyper-build-native.yml's musl job calls this once per ABI.
+  hyper-test-ruby.yml's test-musl job calls this once per ABI.
 
 inputs:
   ruby-version:

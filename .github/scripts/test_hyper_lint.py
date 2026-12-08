@@ -9,8 +9,11 @@ from pathlib import Path
 import unittest
 
 import yaml_lite
+import workflow_steps
 
 WORKFLOWS = Path(__file__).resolve().parents[1] / 'workflows'
+# A binding's steps are its suite action's, read as the calling job words them
+# (workflow_steps.flatten); PHP's are its workflow's own.
 LINUX = "matrix.rid == 'linux-x64'"
 # binding: (workflow, job, the leg's condition, the linters, the first step of the suite they precede)
 LINTS = {
@@ -32,7 +35,7 @@ LINTS = {
 
 
 def steps(workflow, job):
-    return yaml_lite.load((WORKFLOWS / workflow).read_text())['jobs'][job]['steps']
+    return workflow_steps.workflow(WORKFLOWS / workflow)['jobs'][job]['steps']
 
 
 def index(job_steps, name):
@@ -56,7 +59,7 @@ class FoldedLintTests(unittest.TestCase):
     def test_lint_is_off_unless_the_caller_asks(self):
         for binding, (workflow, *_) in LINTS.items():
             with self.subTest(binding=binding):
-                lint = yaml_lite.load((WORKFLOWS / workflow).read_text())['on']['workflow_call']['inputs']['lint']
+                lint = workflow_steps.workflow(WORKFLOWS / workflow)['on']['workflow_call']['inputs']['lint']
                 self.assertEqual((lint['type'], lint['default']), ('boolean', False))
 
     def test_only_the_lint_runs_only_on_request_in_java(self):
@@ -88,7 +91,7 @@ class FoldedLintTests(unittest.TestCase):
 
     def test_core_checks_lints_nothing(self):
         # Formatting and lint are the pull request's question: how did it reach master otherwise.
-        text = (WORKFLOWS / 'hyper-core-checks.yml').read_text()
+        text = workflow_steps.text(WORKFLOWS / 'hyper-core-checks.yml')
         for gone in ('cargo fmt', 'cargo clippy', 'actionlint', 'clang-format', 'setup-go'):
             self.assertNotIn(gone, text.replace('actionlint over', ''), gone)
 
@@ -97,14 +100,13 @@ class AttestationTests(unittest.TestCase):
     # The tail packs from a purpose=release dispatch and nothing else reads a native's provenance
     # (pack-gems, pack-c, pack-nuget, verify-wheels, prepare-maven-package, stage-release).
     BOARD = [p for p in WORKFLOWS.glob('hyper-*.yml')
-             if not p.name.startswith(('hyper-pack-', 'hyper-publish-', 'hyper-pie-', 'hyper-prepare-', 'hyper-stage-'))
-             and p.name not in ('hyper-build-native.yml', 'hyper-check-core.yml')]
+             if not p.name.startswith(('hyper-pack-', 'hyper-publish-', 'hyper-pie-', 'hyper-prepare-'))]
     PURPOSE = "github.event.inputs.purpose == 'release'"
 
     def test_no_board_workflow_signs_unless_a_release_was_dispatched(self):
         signed = 0
         for path in self.BOARD:
-            for job_name, job in yaml_lite.load(path.read_text())['jobs'].items():
+            for job_name, job in workflow_steps.workflow(path)['jobs'].items():
                 for step in job.get('steps', []):
                     with self.subTest(workflow=path.name, job=job_name, step=step.get('name')):
                         if str(step.get('uses', '')).startswith('actions/attest-build-provenance'):
@@ -149,7 +151,7 @@ class GoTierTests(unittest.TestCase):
 
 class SwiftLintTests(unittest.TestCase):
     def test_swift_lints_on_macos_with_the_portable_build(self):
-        text = (WORKFLOWS / 'hyper-test-swift.yml').read_text()
+        text = workflow_steps.text(WORKFLOWS / 'hyper-test-swift.yml')
         self.assertIn('portable_swiftlint.zip', text)
         self.assertIn('../swiftlint_bin/swiftlint lint --strict Sources', text)
         self.assertNotIn('swiftlint-static', text)

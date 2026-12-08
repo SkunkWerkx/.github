@@ -6,14 +6,14 @@ name: HyperForge — test the C archives
 # executes it and builds the consumer's c/smoke/ consumer against it through CMake and
 # pkg-config, shared and static (c/smoke/run.sh says what each build must show).
 #
-# The caller runs it after the jobs that upload native-* (hyper-build-native.yml, Android's
-# included: hyper-build-android.yml) and static-libs (hyper-build-static.yml with android).
+# The caller runs it after the jobs that upload native-* (hyper-core.yml, and Android's:
+# hyper-build-android.yml) and static-libs (hyper-build-static.yml with android).
 # The four Apple mobile archives (static only) are built against on a Mac through the same
 # find_package: linked for an iOS device, run in an iOS simulator, and run as Mac Catalyst on
 # both architectures (c/smoke/apple-mobile.sh). Android and WebAssembly are packed, not run:
 # neither has a runner that executes them.
 #
-# In pr mode hyper-build-native.yml builds no osx-x64 library (it is release-only there), so
+# In pr mode hyper-core.yml builds no osx-x64 library (it is release-only there), so
 # the pack leaves that archive out and its smoke leg says so and stops; a release-mode run,
 # which every master push and tag is, packs and tests all of them.
 
@@ -21,7 +21,7 @@ on:
   workflow_call:
     inputs:
       mode:
-        description: "`release` (the default) packs and tests every platform; `pr` leaves out osx-x64, which hyper-build-native.yml builds only in release mode"
+        description: "`release` (the default) packs and tests every platform; `pr` leaves out osx-x64, which hyper-core.yml builds only in release mode"
         type: string
         default: release
       smokes:
@@ -110,7 +110,7 @@ jobs:
           - { rid: linux-musl-x64, os: ubuntu-26.04, alpine: true }
           - { rid: linux-musl-arm64, os: ubuntu-26.04-arm, alpine: true }
           - { rid: osx-arm64, os: macos-latest }
-          # No Intel macOS runner (hyper-build-native.yml has why): the x86_64 programs run
+          # No Intel macOS runner (hyper-core.yml's core-osx-x64 job has why): the x86_64 programs run
           # under Rosetta, as the osx-x64 Python and Ruby legs do.
           - { rid: osx-x64, os: macos-latest, smoke_arch: x86_64 }
           - { rid: win-x64, os: windows-latest }

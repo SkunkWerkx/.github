@@ -2,7 +2,7 @@ name: musl — run one binding's suite on Alpine against the musl library
 description: >
   One binding, one Alpine container: copies the binding out of the checkout, places the
   musl library musl-native just built where that binding's package layout puts it, and runs
-  the binding's own test suite. hyper-build-native.yml calls this once per binding so that a
+  the binding's own test suite. Each hyper-test-<binding>.yml's test-musl job calls this for its own binding, so a
   red step names the binding that failed.
 
 inputs:

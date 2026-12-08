@@ -29,8 +29,8 @@ on:
         description: >
           `release` (the default) builds, tests and attests every leg a release ships.
           `pr` keeps every leg but osx-x64 (release only) and drops the attestations: a
-          consumer's stage-native-binaries.yml commits bytes from a release's own run, never a
-          PR's, so a `pr`-mode run has nothing that will ever ship and nothing to sign.
+          release packs and stages bytes from its own release-mode run, never a PR's, so a
+          `pr`-mode run has nothing that will ever ship and nothing to sign.
         required: false
         type: string
         default: release
@@ -46,7 +46,7 @@ on:
         description: >
           Also cross-build the core for osx-x64 on the Apple silicon runner, run the crate's
           own suite on it under Rosetta, and upload and attest it as `native-osx-x64`. There
-          is no Intel macOS leg; hyper-build-native.yml has the sunset. Release mode only.
+          is no Intel macOS leg; the core-osx-x64 job has the sunset. Release mode only.
         required: false
         type: boolean
         default: true
@@ -151,238 +151,34 @@ jobs:
           path: .hyperforge
           persist-credentials: false
 
-      - uses: dtolnay/rust-toolchain@b725eda525362e7cf34af9a7243cac1e3f01a7ec # stable
+      # The leg's steps live in one action, which hyper-board.yml's legs run too (suite-core): the
+      # toolchain, the companion fetch, the lint when asked, then the build and the suite.
+      - name: The core's steps
+        uses: ./.hyperforge/.github/actions/suite-core
         with:
-          components: ${{ inputs.lint && matrix.rid == 'linux-x64' && 'rustfmt, clippy' || '' }}
-          targets: ${{ inputs.lint && matrix.rid == 'linux-x64' && format('thumbv7em-none-eabi,wasm32-unknown-unknown{0}', inputs.clippy_targets != '' && format(',{0}', inputs.clippy_targets) || '') || '' }}
-
-      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
-        with:
-          python-version: "3.x"
-
-      # The pinned companion (companion-pins): nothing without a `companions` block in
-      # hyper.json, the release guard alone in a release dispatch, and otherwise the Cargo
-      # patch, proven, before anything resolves the companion.
-      - name: Fetch the companions
-        id: companions
-        uses: ./.hyperforge/.github/actions/fetch-companions
-        with:
-          leg: hyper-core.yml:core:${{ matrix.rid }}
-
-      # The lint, ahead of the build, in the job that already set the toolchain up. A red lint here
-      # stops the core, and with it the suites that wait for it.
-      - name: cargo fmt --check
-        if: inputs.lint && matrix.rid == 'linux-x64'
-        working-directory: rust
-        run: |
-          set -euo pipefail
-          cargo fmt --check
-          for companion in fuzz browser-test; do
-            if [ -f "$companion/Cargo.toml" ]; then cargo fmt --check --manifest-path "$companion/Cargo.toml"; fi
-          done
-      - name: cargo clippy
-        if: inputs.lint && matrix.rid == 'linux-x64'
-        working-directory: rust
-        env:
-          NO_STD_RUSTFLAGS: ${{ inputs.no_std_rustflags }}
-          EXTRA_FEATURES: ${{ inputs.extra_features }}
-          CLIPPY_TARGETS: ${{ inputs.clippy_targets }}
-        run: |
-          set -euo pipefail
-          cargo clippy --all-targets -- -D warnings
-          if [ -n "$EXTRA_FEATURES" ]; then cargo clippy --all-targets --features "$EXTRA_FEATURES" -- -D warnings; fi
-          RUSTFLAGS="$NO_STD_RUSTFLAGS" cargo clippy --no-default-features --target thumbv7em-none-eabi -- -D warnings
-          cargo clippy --no-default-features --features cdylib -- -D warnings
-          cargo clippy --features python -- -D warnings
-          for target in ${CLIPPY_TARGETS//,/ }; do cargo clippy --target "$target" -- -D warnings; done
-          [ -f fuzz/Cargo.toml ] && cargo clippy --manifest-path fuzz/Cargo.toml --all-targets -- -D warnings
-          [ -f browser-test/Cargo.toml ] && cargo clippy --manifest-path browser-test/Cargo.toml --target wasm32-unknown-unknown --all-targets -- -D warnings
-          true
-
-      - uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7.1.0
-        if: inputs.lint && matrix.rid == 'linux-x64'
-        with:
-          go-version: "1.26.x"
-          cache: false
-      - name: Install the pinned workflow validator
-        if: inputs.lint && matrix.rid == 'linux-x64'
-        run: go install github.com/rhysd/actionlint/cmd/actionlint@v1.7.12
-      - name: Validate workflow syntax, interfaces and dependency graph
-        if: inputs.lint && matrix.rid == 'linux-x64'
-        run: actionlint -shellcheck= -ignore 'property "workflow_(sha|repository)" is not defined'
-
-      # The smoke consumers and the hand-written C++ header are source like any other:
-      # c/.clang-format for C and C++ (the cbindgen header is generated, and checked by
-      # rust/tests/header.rs instead), shellcheck for the scripts. The runner image ships both.
-      - name: clang-format and shellcheck
-        if: inputs.lint && matrix.rid == 'linux-x64' && inputs.c_lint
-        run: |
-          set -euo pipefail
-          clang-format --version
-          shopt -s nullglob
-          clang-format --style=file:c/.clang-format --dry-run -Werror c/smoke/*.c c/smoke/*.cpp include/*.hpp
-          shellcheck c/smoke/*.sh
-
-      # The plain core is built through the crate's own `cargo cdylib` alias (rust/.cargo/
-      # config.toml), because how it is built is the crate's call: every Hyper* alias today
-      # builds the library without std, abort-on-panic, output in target/release/.
-      - name: Build native core (release)
-        working-directory: rust
-        run: cargo cdylib
-
-      # Every binding's README promises these two RIDs load on glibc 2.34 or newer, and that
-      # number is a property of the build image as much as of the source: a newer image can
-      # resolve the same calls to newer symbol versions and raise the floor without a line of
-      # Rust changing. This keeps the next image bump, or the next std, from moving it silently.
-      - name: glibc floor — nothing newer than GLIBC_2.34 is referenced
-        if: ${{ inputs.mode != 'pr' && (runner.os == 'Linux') }}
-        working-directory: rust
-        run: |
-          set -euo pipefail
-          newest=$(objdump -T "target/release/${{ matrix.lib_name }}" | grep -o 'GLIBC_[0-9.]*' | sort -uV | tail -1)
-          echo "newest glibc symbol version referenced: $newest"
-          if [ "$(printf '%s\n' GLIBC_2.34 "$newest" | sort -V | tail -1)" != GLIBC_2.34 ]; then
-            echo "::error::${{ matrix.lib_name }} references $newest; the documented floor for ${{ matrix.rid }} is glibc 2.34"
-            objdump -T "target/release/${{ matrix.lib_name }}" | grep -F "$newest"
-            exit 1
-          fi
-
-      # Unit tests, each repo's shared conformance corpus, and its counting-allocator
-      # allocation proof, per leg.
-      - name: Run Rust test suite
-        working-directory: rust
-        run: cargo test --release
-
-      - name: Collect native artifact
-        id: native_lib
-        run: |
-          mkdir -p out
-          cp "rust/target/release/${{ matrix.lib_name }}" "out/${{ matrix.lib_name }}"
-
-      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
-        with:
-          name: native-${{ matrix.rid }}
-          path: out/${{ matrix.lib_name }}
-
-      # Provenance for an artifact a consumer can't reproduce; hyper-build-native.yml has the
-      # whole argument and the verifying command (`--signer-repo SkunkWerkx/.github`, since
-      # the signing workflow lives here, not in the caller). Release mode only, and never
-      # from a fork, whose token cannot sign.
-      - name: Attest native build provenance
-        if: >-
-          inputs.attest_native && github.event.inputs.purpose == 'release'
-        uses: actions/attest-build-provenance@4d101475d8b20a2381f78447822ac1eab6504dd8 # v4.2.2
-        with:
-          subject-path: out/${{ matrix.lib_name }}
-
-      # This leg's own static archive, from this commit, for the C archive below. Not
-      # uploaded: what ships is hyper-build-static.yml's output.
-      - name: Build this leg's static libraries
-        if: ${{ inputs.mode != 'pr' && (!cancelled() && steps.native_lib.conclusion == 'success' && inputs.static_libs) }}
-        uses: ./.hyperforge/.github/actions/static-libs
-        with:
+          attest_native: ${{ inputs.attest_native }}
+          c_lint: ${{ inputs.c_lint }}
+          c_smoke: ${{ inputs.c_smoke }}
+          clippy_targets: ${{ inputs.clippy_targets }}
           crate: ${{ inputs.crate }}
+          extra_features: ${{ inputs.extra_features }}
+          leg: hyper-core.yml:core:${{ matrix.rid }}
+          lib_name: ${{ matrix.lib_name }}
+          lint: ${{ inputs.lint }}
+          mode: ${{ inputs.mode }}
+          no_std_rustflags: ${{ inputs.no_std_rustflags }}
           project: ${{ inputs.project }}
-          targets: ${{ matrix.static_targets }}
-          upload: "false"
-
-      # The export surface, from hyper.json's exports rule through hyper_config.py, and the
-      # consumer's cdylib_smoke script when it names one.
-      - name: Name this RID's library and the smoke script
-        if: inputs.mode != 'pr'
-        id: names
-        env:
-          RID: ${{ matrix.rid }}
-        run: |
-          set -euo pipefail
-          python3 - "$RID" >> "$GITHUB_OUTPUT" <<'PY'
-          import sys
-          sys.path.insert(0, '.hyperforge/.github/scripts')
-          import hyper_config
-          cfg = hyper_config.load('.')
-          print(f'lib={cfg.lib_name(sys.argv[1])}')
-          print(f'smoke={cfg.cdylib_smoke or ""}')
-          print('exports=' + ' '.join(sorted(cfg.core_exports())))
-          PY
-
-      # Exactly the C ABI symbols the source declares, and nothing else, where the platform's
-      # nm can list them (not Windows).
-      - name: Check the cdylib exports
-        if: ${{ inputs.mode != 'pr' && (runner.os != 'Windows') }}
-        working-directory: rust
-        env:
-          LIB: ${{ steps.names.outputs.lib }}
-          WANT: ${{ steps.names.outputs.exports }}
-        run: |
-          set -euo pipefail
-          lib="target/release/$LIB"
-          if [ "$RUNNER_OS" = macOS ]; then
-            exports=$(nm -gU "$lib" | awk '$2 == "T" {print $3}' | sed 's/^_//' | sort)
-          else
-            exports=$(nm -D --defined-only "$lib" | awk '$2 == "T" {print $3}' | sort)
-          fi
-          echo "$exports"
-          want=$(tr ' ' '\n' <<<"$WANT" | sort)
-          if [ "$exports" != "$want" ]; then
-            echo "::error::exports differ from the source's C ABI: $(diff <(echo "$want") <(echo "$exports") | grep '^[<>]' | tr '\n' ' ')"
-            exit 1
-          fi
-
-      - name: Load it and call every export
-        if: ${{ inputs.mode != 'pr' && (steps.names.outputs.smoke != '') }}
-        env:
-          LIB: ${{ steps.names.outputs.lib }}
-          SMOKE: ${{ steps.names.outputs.smoke }}
-        run: python -I "$SMOKE" "rust/target/release/$LIB" rust/Cargo.toml
-
-      - name: Install pkg-config
-        if: ${{ inputs.mode != 'pr' && (inputs.c_smoke && inputs.static_libs && runner.os != 'Windows') }}
-        run: |
-          command -v pkg-config >/dev/null && exit 0
-          if [ "$RUNNER_OS" = macOS ]; then brew install pkgconf; else sudo apt-get update && sudo apt-get install -y pkg-config; fi
-
-      # A pinned companion: the archives of its c-packages-ci, unpacked into .companions/, are the
-      # ones c/smoke/<name>.sh reports for every platform (fetch-companions set <NAME>_PACKAGES).
-      - name: The smoke takes the pinned companion
-        if: ${{ inputs.c_smoke && inputs.static_libs && steps.companions.outputs.active == 'true' }}
-        env:
-          FETCH_PYTHON: ${{ steps.companions.outputs.python }}
-          RID: ${{ matrix.rid }}
-        run: '"$FETCH_PYTHON" .hyperforge/.github/scripts/companion_origin.py c --root . --installed --rid "$RID"'
-
-      # The archive as the release packs it, from this leg's two libraries, then the smoke
-      # consumers built against it every way a consumer would (c/smoke/run.sh says what each
-      # build must show). SMOKE_CXX: every runner's compiler has C++23's <expected>, so the
-      # C++ header's build is required, never skipped. Windows' import library takes LLVM's
-      # llvm-readobj and llvm-dlltool, which the image ships.
-      - name: Smoke-test the C archive
-        if: ${{ inputs.mode != 'pr' && (inputs.c_smoke && inputs.static_libs) }}
-        env:
-          CRATE: ${{ inputs.crate }}
-          PROJECT: ${{ inputs.project }}
-          RID: ${{ matrix.rid }}
-          LIB: ${{ steps.names.outputs.lib }}
-          SMOKE_CXX: "1"
-        run: |
-          set -euo pipefail
-          case "$RID" in
-            win-*)
-              static="csharp/$PROJECT/staticlibs/$RID/$CRATE.lib"
-              command -v llvm-dlltool >/dev/null || export PATH="/c/Program Files/LLVM/bin:$PATH"
-              command -v llvm-dlltool >/dev/null || { echo "::error::llvm-dlltool not found; the import library needs LLVM"; exit 1; }
-              ;;
-            *) static="csharp/$PROJECT/staticlibs/$RID/lib$CRATE.a" ;;
-          esac
-          [ -f "$static" ] || { echo "::error::no static archive at $static (csharp/$PROJECT must exist for the static-libs composite to place one)"; exit 1; }
-          version=$(sed -n 's/^version = "\(.*\)"/\1/p' rust/Cargo.toml | head -n 1)
-          tree=$(python3 .hyperforge/.github/scripts/c_package.py assemble --rid "$RID" --out c-archive \
-                   --static "$static" --shared "rust/target/release/$LIB")
-          c/smoke/run.sh "$tree" "$version"
+          rid: ${{ matrix.rid }}
+          static_libs: ${{ inputs.static_libs }}
+          static_targets: ${{ matrix.static_targets }}
 
   # ===========================================================================
   # The two musl RIDs: built and tested inside Alpine containers by the musl-native composite,
-  # which uploads and attests `native-{rid}` itself (hyper-build-native.yml has why a separate
-  # job rather than two more matrix rows). The static archive is built on the runner, not in a
+  # which uploads and attests `native-{rid}` itself. A separate job rather than two more
+  # matrix rows because the matrix legs take their toolchains from setup-* actions and the
+  # runner image, and most of those have no Alpine story; here every step is `docker run` on an
+  # Alpine image, the one a consumer's Dockerfile starts FROM, on an Ubuntu runner of the
+  # matching architecture. The static archive is built on the runner, not in a
   # container: it is not linked here, so it is the same bytes wherever it is compiled. The
   # smokes run in Alpine, where the archive's libraries are the platform's own.
   # ===========================================================================
@@ -538,8 +334,31 @@ jobs:
 
   # ===========================================================================
   # Intel macOS, in its sunset: cross-built on the Apple silicon runner, the crate's suite and
-  # the smokes under Rosetta (hyper-build-native.yml's osx-x64 job has what is and is not
-  # tested there, and the end date). Release mode only.
+  # the smokes under Rosetta. Release mode only.
+  #
+  # This RID had a leg of its own until 2026-10. It was the slowest job on the board by a wide
+  # margin (37 minutes on HyperCast run 36894631512, against 8 for Apple silicon and 15 for the
+  # slowest Windows leg; every step 4-8x slower), on hardware Apple stopped selling in 2023 and
+  # a runner class GitHub retires by Fall 2027. The platform is not dropped, the leg is:
+  #
+  #  * The library is still built, uploaded as `native-osx-x64` and attested, so every package
+  #    carries it as before. Rust cross-compiles x86_64-apple-darwin on an arm64 Mac with
+  #    nothing but the target installed; Xcode's linker handles both architectures.
+  #  * The crate's own suite still runs on it. `cargo test --target x86_64-apple-darwin` on an
+  #    arm64 Mac executes the x86_64 test binary through Rosetta 2, so this is the real code
+  #    on the real instruction set, not a compile check.
+  #  * Two bindings have an osx-x64 job of their own (hyper-test-typescript.yml's addon,
+  #    cross-built the same way and tested on an x64 Node under Rosetta, and
+  #    hyper-test-java.yml's JNI shim). Every other one runs on osx-arm64, against the same
+  #    source; what is not proven per release is each of those runtimes' own x64 macOS build
+  #    loading the library.
+  #  * No Magnus extension is built for it: it needs an x86_64 build of Ruby to compile
+  #    against, which is the leg again. Ruby there installs the universal gem and runs on
+  #    Fiddle over this library. The PHP extension has no osx-x64 zip (php_ext_package.py has
+  #    the receipt); no leg builds a language runtime.
+  #
+  # Rosetta has an end date of its own (Apple keeps it through macOS 27), and this job goes
+  # when it does or when the RID is retired, whichever is first.
   # ===========================================================================
   core-osx-x64:
     if: inputs.osx_x64 && inputs.mode != 'pr'

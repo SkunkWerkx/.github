@@ -16,16 +16,16 @@ name: HyperForge — build static libraries
 #
 # This workflow builds all nine archives on one runner (a static library is never linked, so
 # every target — macOS and Windows included — cross-compiles with no C toolchain), uploads
-# them as `static-libs` and attests them; a caller's stage-native-binaries.yml commits
-# exactly those bytes into the Swift trees, and hyper-test-swift-static.yml runs the Swift
-# binding against them. A caller runs it as its own job, so the jobs that need only the
+# them as `static-libs` and attests them; hyper-pack-nuget.yml packs exactly those bytes, the
+# Swift ones ship as the release's zips, and hyper-test-swift.yml runs the Swift binding
+# against them. A caller runs it as its own job, so the jobs that need only the
 # archives (Swift static, Apple mobile, Android) start once they exist rather than when the
 # whole native matrix finishes.
 #
-# C# is tested where its toolchain already is: each leg of the native matrix and of its musl
-# job builds its own target's archive first and links it in its own suite. Go links none of
+# C# is tested where its toolchain already is: hyper-test-csharp.yml's legs, Alpine included,
+# download the archives in release mode and link their own target's in the Native AOT publish. Go links none of
 # these: its core is committed Go source, translated from the crate's wasm32-wasip1 build
-# (go/internal/wasm2go in the caller), and hyper-check-core.yml's lint-go regenerates and
+# (go/internal/wasm2go in the caller), and hyper-test-go.yml's `core` linter tier regenerates and
 # diffs it.
 
 on:

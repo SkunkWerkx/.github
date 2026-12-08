@@ -2,9 +2,9 @@
 overrides: the one place that knows (the companion-pins spec, "The mapping").
 
 A leg is one job, or one matrix entry of it, of a Forge workflow a consumer's board calls
-(`hyper-core*`, `hyper-build-*`, `hyper-lint-*`, `hyper-test-*`, and the legacy
-`hyper-check-core`), read from the workflows with yaml_lite rather than kept by hand, plus the
-few board jobs every Hyper* ci.yml keeps as its own (CONSUMER_LEGS). The artifact names are the
+(`hyper-core*`, `hyper-build-*`, `hyper-lint-*`, `hyper-test-*`), read from the workflows with
+yaml_lite rather than kept by hand, plus the few board jobs every Hyper* ci.yml keeps as its
+own (CONSUMER_LEGS). The artifact names are the
 Forge's upload names, which carry no crate: `test_companion_map` holds every name this module
 returns against the literal names a full board's upload steps produce (`producers`), so a
 renamed artifact fails a Forge test, not a consumer's run.
@@ -16,18 +16,14 @@ import re
 from typing import NamedTuple
 
 import php_ext_package
+import workflow_steps
 import yaml_lite
 
 GITHUB = Path(__file__).resolve().parents[1]
-WORKFLOW_GLOBS = ('hyper-core*.yml', 'hyper-check-core.yml', 'hyper-build-*.yml', 'hyper-lint-*.yml', 'hyper-test-*.yml')
-# Workflows no companion's ci.yml calls since the producer extraction (docs/ci-timing-baseline.md;
-# HyperTabular, a consumer, still calls them until it moves): their legs are still mapped, in case
-# one is called again, but an artifact one of them uploads never reaches a companion's run, so it
-# proves nothing about a name.
-LEGACY_WORKFLOWS = ('hyper-build-native.yml', 'hyper-check-core.yml', 'hyper-test-swift-static.yml')
-# The workflows a full board's ci.yml calls that can upload what a leg takes: these globs minus
-# LEGACY_WORKFLOWS, with the composite actions they use. No pack, publish or release workflow.
-PRODUCER_GLOBS = ('hyper-core*.yml', 'hyper-build-*.yml', 'hyper-lint-*.yml', 'hyper-test-*.yml')
+WORKFLOW_GLOBS = ('hyper-core*.yml', 'hyper-build-*.yml', 'hyper-lint-*.yml', 'hyper-test-*.yml')
+# The workflows a full board's ci.yml calls that can upload what a leg takes: the same globs,
+# with the composite actions they use. No pack, publish or release workflow.
+PRODUCER_GLOBS = WORKFLOW_GLOBS
 # The inputs the companion's (HyperCast's) ci.yml passes that reach an upload name, where they
 # differ from the Forge default: its test-ruby job adds the compat ABI, so the board uploads
 # ruby-native-<rid>-3.4 beside the default ruby_version's -4.0. Every other name-bearing input is
@@ -55,9 +51,9 @@ class Leg(NamedTuple):
 
 
 # The matrix values that choose a leg's artifacts beyond its rid: the Ruby ABI (one of the
-# config's ruby_abis; absent, every one), the PHP minor and thread safety (`nts` or `zts`; absent,
-# NTS), and hyper-build-native.yml's shard.
-LEG_KEYS = ('abi', 'minor', 'ts', 'shard')
+# config's ruby_abis; absent, every one), and the PHP minor and thread safety (`nts` or `zts`;
+# absent, NTS).
+LEG_KEYS = ('abi', 'minor', 'ts')
 _LEG_PART = re.compile(r'[A-Za-z0-9_.-]+')
 
 
@@ -100,9 +96,6 @@ def leg_string(leg):
 ROLES = {
     'rust': (('rust',), ()),
     'go': (('go',), ()),
-    # The Go lint regenerates the translated core (TestCoreIsCurrent), building the consumer's
-    # crate and the companion's with it: the Cargo patch as well as the replace.
-    'go-lint': (('rust', 'go'), ()),
     'python': (('rust', 'python'), ('pypi-wheels-{rid}',)),
     # build-wheels tests each wheel in fresh venvs, some with no wheel of the companion's.
     'python-wheels': (('rust', 'python'), ('pypi-wheels-{rid}', 'pypi-wheels-sdist')),
@@ -120,7 +113,6 @@ ROLES = {
     # The ruby.wasm build links the companion's <name>-wasm gem, which the wiring packs from the
     # pin around the companion's own wasm32-wasip1 archive for the leg's minor (abi=).
     'ruby-wasm': (('rust', 'ruby'), ('ruby-wasm-{abi}',)),
-    'ruby-lint': (('ruby',), ()),
     'java': (('rust', 'java'), ('jni-{rid}', 'native-{rid}')),
     'csharp': (('csharp',), ('native-{rid}', 'static-libs')),
     'csharp-blazor': (('csharp',), (WASM_ARCHIVE,)),
@@ -132,11 +124,7 @@ ROLES = {
     'c': (('c',), (C_PACKAGES,)),
 }
 
-# hyper-build-native.yml's Windows shards: `ffi` and `swift-ruby`; every other leg is `all`.
-_FFI = ('rust', 'go', 'java', 'npm', 'r', 'python', 'csharp')
-_SHARDS = {'all': _FFI + ('swift', 'ruby'), 'ffi': _FFI, 'swift-ruby': ('rust', 'swift', 'ruby')}
-
-# (workflow, job) -> its roles, or ('shard', {value: roles}) where a matrix column decides.
+# (workflow, job) -> its roles.
 JOBS = {
     # Each core leg smoke-tests its own C archive, whose C++ programs build against the
     # companion's (c/smoke/<name>.sh): on a PR board, the only C smoke there is.
@@ -145,25 +133,8 @@ JOBS = {
     ('hyper-core.yml', 'core-osx-x64'): ('rust', 'c'),
     ('hyper-core-checks.yml', 'checks'): ('rust',),
     ('hyper-core-proofs.yml', 'proofs'): ('rust',),
-    ('hyper-check-core.yml', 'check-no-std'): ('rust',),
-    ('hyper-check-core.yml', 'check-no-panic'): ('rust',),
-    ('hyper-check-core.yml', 'check-core'): ('rust',),
-    ('hyper-check-core.yml', 'check-cdylib'): ('rust',),
-    ('hyper-check-core.yml', 'test-wasi'): ('rust',),
-    ('hyper-check-core.yml', 'lint-rust'): ('rust',),
-    ('hyper-check-core.yml', 'check-msrv'): ('rust',),
-    ('hyper-check-core.yml', 'check-semver'): ('rust',),
-    ('hyper-check-core.yml', 'test-big-endian'): ('rust',),
-    ('hyper-check-core.yml', 'lint-go'): ('go-lint',),
-    ('hyper-check-core.yml', 'lint-node'): ('npm',),
-    ('hyper-check-core.yml', 'lint-java-jni'): ('rust',),
-    ('hyper-check-core.yml', 'lint-r'): ('r',),
-    ('hyper-check-core.yml', 'lint-ruby'): ('ruby-lint',),
     ('hyper-build-android.yml', 'build-native-android'): ('rust',),
     ('hyper-build-static.yml', 'build-static-libs'): ('rust',),
-    ('hyper-build-native.yml', 'build-native'): ('shard', _SHARDS),
-    ('hyper-build-native.yml', 'build-native-osx-x64'): ('rust', 'java', 'npm'),
-    ('hyper-build-native.yml', 'build-native-musl'): ('rust', 'java', 'go', 'npm', 'csharp', 'ruby', 'python'),
     ('hyper-build-php-extension.yml', 'build'): ('php',),
     ('hyper-build-wasm.yml', 'build-node-wasi'): ('npm-wasi',),
     ('hyper-build-wasm.yml', 'build-wasm'): ('rust',),
@@ -191,7 +162,6 @@ JOBS = {
     ('hyper-test-ruby.yml', 'test'): ('ruby',),
     ('hyper-test-ruby.yml', 'test-musl'): ('ruby',),
     ('hyper-test-swift.yml', 'test'): ('swift',),
-    ('hyper-test-swift-static.yml', 'test-swift-static'): ('swift',),
     ('hyper-test-typescript.yml', 'test'): ('npm',),
     ('hyper-test-typescript.yml', 'test-musl'): ('npm',),
     ('hyper-test-typescript.yml', 'test-osx-x64'): ('npm',),
@@ -222,21 +192,7 @@ CONSUMER_LEGS = tuple(Leg(workflow, job, CONSUMER_RIDS.get(job), {}) for workflo
 # Jobs that never touch the companion, each with why.
 NO_COMPANION = {
     ('hyper-build-php-extension.yml', 'version'): 'reads the crate version (cargo metadata --no-deps) and computes the matrix; builds nothing',
-    ('hyper-build-native.yml', 'build-php-extension'): "a call of hyper-build-php-extension.yml, whose own legs are mapped there",
     ('hyper-build-wheels.yml', 'sdist-config'): "reads the consumer's hyper.json for the sdist switch; builds nothing",
-    ('hyper-check-core.yml', 'lint-python'): 'ruff over python/, which reads the sources alone and installs no dependency',
-    ('hyper-check-core.yml', 'lint-php'): "phpcs over php/, after a composer install of php/'s dev tools, which "
-                                         'require no ext-<companion> and load no extension',
-    ('hyper-check-core.yml', 'check-exports'): "a static scan of the consumer's export sites and header; builds nothing",
-    ('hyper-check-core.yml', 'check-corpus'): "re-derives the consumer's corpus from its own oracle script; builds nothing",
-    ('hyper-check-core.yml', 'lint-workflows'): "actionlint over the consumer's workflows; builds nothing",
-    ('hyper-check-core.yml', 'format-csharp'): '`dotnet format whitespace` over the solution, which restores nothing '
-                                               '(no project.assets.json, no package folder: measured)',
-    ('hyper-check-core.yml', 'format-java'): "spotlessCheck, which resolves no dependency (measured: Gradle's module "
-                                             'cache holds no companion after it)',
-    ('hyper-check-core.yml', 'lint-swift'): 'SwiftLint over swift/Sources, which reads files and resolves no package',
-    ('hyper-check-core.yml', 'format-swift'): '`swift format lint`, which reads files and resolves no package '
-                                              '(measured: no .build, no Package.resolved)',
     ('hyper-test-c.yml', 'pack'): "packs the consumer's own libraries (c_package.py pack) and lints its smoke "
                                   "sources; it never reads the companion's archive",
 }
@@ -327,13 +283,7 @@ def _roles(leg):
         return ()
     if key not in JOBS:
         raise ValueError(f'{leg.workflow}:{leg.job} is not mapped: add it to companion_map.JOBS or NO_COMPANION')
-    roles = JOBS[key]
-    if roles and roles[0] == 'shard':
-        shard = leg.extra.get('shard', 'all')
-        if shard not in roles[1]:
-            raise ValueError(f'{leg.workflow}:{leg.job}: no shard {shard!r}')
-        roles = roles[1][shard]
-    return roles
+    return JOBS[key]
 
 
 def ecosystems_for(leg):
@@ -387,11 +337,9 @@ def _artifacts(leg, cfg, github):
 
 def _unread_keys(leg):
     """The leg's LEG_KEYS values nothing of its job reads: `abi`, `minor` and `ts` where no
-    template of its roles has the field, `shard` off a shard job."""
-    key = (leg.workflow, leg.job)
-    sharded = key in JOBS and JOBS[key] and JOBS[key][0] == 'shard'
+    template of its roles has the field."""
     fields = {f for role in _roles(leg) for t in ROLES[role][1] for f in re.findall(r'\{(\w+)\}', t)}
-    return [k for k in LEG_KEYS if k in leg.extra and not (k in fields or (k == 'shard' and sharded))]
+    return [k for k in LEG_KEYS if k in leg.extra and k not in fields]
 
 
 def artifacts_for(leg, crate, cfg, github=GITHUB):
@@ -411,12 +359,11 @@ def artifacts_for(leg, crate, cfg, github=GITHUB):
 
 
 def all_artifacts(cfg, github=GITHUB):
-    """Every artifact any leg of a board takes (LEGACY_WORKFLOWS' legs left out): what the
-    companions job downloads from a pinned run."""
+    """Every artifact any leg of a board takes: what the companions job downloads from a
+    pinned run."""
     names = set()
     for leg in legs(github) + list(CONSUMER_LEGS):
-        if leg.workflow not in LEGACY_WORKFLOWS:
-            names.update(_artifacts(leg, cfg, Path(github)))
+        names.update(_artifacts(leg, cfg, Path(github)))
     return names
 
 
@@ -457,7 +404,7 @@ def producer_workflows(github=GITHUB):
     seen = []
     for pattern in PRODUCER_GLOBS:
         for path in sorted((Path(github) / 'workflows').glob(pattern)):
-            if path.name not in LEGACY_WORKFLOWS and path not in seen:
+            if path not in seen:
                 seen.append(path)
     return seen
 
@@ -466,7 +413,9 @@ def producers(github=GITHUB):
     """Every literal artifact name a full board's upload steps produce. A job's names are
     resolved per matrix entry (the PHP build's computed matrix through php_ext_package), with
     the workflow's input defaults under COMPANION_INPUTS; a composite action's from the calling
-    step's `with:`, itself resolved in the caller's scope, then the action's own defaults."""
+    step's `with:`, itself resolved in the caller's scope, then the action's own defaults. A
+    job's steps are read with the suite actions' in the place of their calls
+    (workflow_steps.flatten), so a name a suite uploads is the calling job's."""
     names = set()
     for path in producer_workflows(github):
         data = yaml_lite.load(path.read_text(encoding='utf-8'))
@@ -476,9 +425,10 @@ def producers(github=GITHUB):
         for job_name, job in (data.get('jobs') or {}).items():
             for entry in _entries(path.name, job_name, job, base):
                 scope = {**base, **{f'matrix.{k}': v for k, v in entry.items()}}
-                for template in _uploads(job.get('steps')):
+                steps = workflow_steps.flatten(job.get('steps'), Path(github) / 'actions')
+                for template in _uploads(steps):
                     names.add(_resolve(template, scope))
-                for step in job.get('steps') or []:
+                for step in steps:
                     action = _action(step, github)
                     if not action:
                         continue
@@ -498,8 +448,9 @@ def name_inputs(path, github=GITHUB):
     data = yaml_lite.load(Path(path).read_text(encoding='utf-8'))
     found = set()
     for job in (data.get('jobs') or {}).values():
-        texts = [str(t) for t in _uploads(job.get('steps'))]
-        for step in job.get('steps') or []:
+        steps = workflow_steps.flatten(job.get('steps'), Path(github) / 'actions')
+        texts = [str(t) for t in _uploads(steps)]
+        for step in steps:
             action = _action(step, github)
             if action:
                 spec = yaml_lite.load(action.read_text(encoding='utf-8'))

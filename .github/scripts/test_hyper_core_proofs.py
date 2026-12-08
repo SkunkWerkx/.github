@@ -7,6 +7,7 @@ from pathlib import Path
 import unittest
 
 import yaml_lite
+import workflow_steps
 
 WORKFLOWS = Path(__file__).resolve().parents[1] / 'workflows'
 PROOFS = ['cargo check (no_std, bare metal)',
@@ -18,7 +19,7 @@ PROOFS = ['cargo check (no_std, bare metal)',
 
 
 def steps(name, job):
-    return yaml_lite.load((WORKFLOWS / name).read_text())['jobs'][job]['steps']
+    return workflow_steps.workflow(WORKFLOWS / name)['jobs'][job]['steps']
 
 
 class CoreProofsWorkflowTests(unittest.TestCase):
@@ -40,8 +41,8 @@ class CoreProofsWorkflowTests(unittest.TestCase):
                 self.assertNotIn('matrix.', gate)
 
     def test_the_inputs_match_core_checks(self):
-        inputs = yaml_lite.load((WORKFLOWS / 'hyper-core-proofs.yml').read_text())['on']['workflow_call']['inputs']
-        others = yaml_lite.load((WORKFLOWS / 'hyper-core-checks.yml').read_text())['on']['workflow_call']['inputs']
+        inputs = workflow_steps.workflow(WORKFLOWS / 'hyper-core-proofs.yml')['on']['workflow_call']['inputs']
+        others = workflow_steps.workflow(WORKFLOWS / 'hyper-core-checks.yml')['on']['workflow_call']['inputs']
         for name in ('no_std', 'no_std_rustflags', 'no_panic', 'no_panic_command', 'no_panic_canary'):
             with self.subTest(input=name):
                 self.assertEqual(inputs[name], others[name])
