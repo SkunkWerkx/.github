@@ -655,6 +655,43 @@ class MuslNativeTests(unittest.TestCase):
         self.assertIn('if [ "$CORE" = true ]', script)
 
 
+class InlineContainerScriptTests(unittest.TestCase):
+    """A script handed to a container as `sh -euc '...'` is one single-quoted string: an
+    apostrophe in one of its comments ends the string, and the host shell then runs whatever
+    follows (a backticked `cargo cdylib` ran on the runner and failed both musl core legs of
+    HyperUuid's board, 2026-12-08)."""
+
+    OPENS = re.compile(r"\b(?:sh|bash) -[a-z]*c '\s*$")
+
+    @classmethod
+    def comments(cls, text):
+        """(line number, line) for each comment line inside an inline container script."""
+        inside = False
+        for number, line in enumerate(text.splitlines(), 1):
+            if not inside:
+                inside = bool(cls.OPENS.search(line))
+            elif line.lstrip().startswith('#'):
+                yield number, line
+            elif line.count("'") % 2:
+                inside = False
+
+    def test_no_comment_in_an_inline_container_script_ends_its_string(self):
+        root = ACTIONS.parent
+        files = [f for f in sorted(root.rglob('*')) if f.suffix in ('.sh', '.yml')]
+        seen = 0
+        for path in files:
+            for number, line in self.comments(path.read_text()):
+                seen += 1
+                with self.subTest(file=str(path.relative_to(root)), line=number):
+                    self.assertNotIn("'", line)
+                    self.assertNotIn('`', line)
+        self.assertGreaterEqual(seen, 5)
+
+    def test_the_rule_sees_an_apostrophe(self):
+        text = 'docker run "$image" sh -euc \'\n    # fine\n    # the crate\'s own\n    cargo test\n\'\n# it\'s outside\n'
+        self.assertEqual([n for n, line in self.comments(text) if "'" in line], [3])
+
+
 class MuslSuiteTests(unittest.TestCase):
     """suite-musl.sh demands the musl core for every binding that loads it; Go's translated
     core loads nothing, so a consumer's hyper-test-go.yml musl leg runs it with no library dir."""
