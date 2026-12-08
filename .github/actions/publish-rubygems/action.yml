@@ -56,7 +56,7 @@ runs:
       shell: bash
       run: python3 "$FORGE_SCRIPTS/release_inventory.py" verify --registry ruby --workspace .
 
-    - uses: ruby/setup-ruby@de492cf36cbab201753d720ce4f4e336cd688c94 # v1.336.0
+    - uses: ruby/setup-ruby@78c62f2208e480ce3d5ae4dfd9b9e181acf48b63 # v1.344.0
       with:
         ruby-version: ${{ inputs.ruby_version }}
 
@@ -67,7 +67,7 @@ runs:
 
     # The OIDC exchange runs even when nothing is uploaded: the tag run proves the Trusted
     # Publisher registration before the publish dispatch depends on it.
-    - uses: rubygems/configure-rubygems-credentials@dc5a8d8553e6ee01fc26761a49e99e733d17954a # v2.1.0
+    - uses: rubygems/configure-rubygems-credentials@c6ca7f4bac0e29c9bde8eeae0a0a986b27efa05f # v2.2.0
       if: steps.pending.outputs.pending == 'true'
 
     - name: Publish only missing preserved gems

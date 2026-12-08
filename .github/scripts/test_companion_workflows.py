@@ -1197,7 +1197,10 @@ class FetchStepTests(unittest.TestCase):
         proof = steps[rspec - 1]
         self.assertEqual(proof['if'], "inputs.companions == 'true'")
         self.assertRegex(proof['run'], PROOF)
-        self.assertLess(self._index(steps, 'ruby/setup-ruby@de492cf36cbab201753d720ce4f4e336cd688c94'), rspec - 1)
+        # By the action, not its pin: Dependabot moves the commit (#18 failed on this line alone).
+        setup = [i for i, s in enumerate(steps) if str(s.get('uses', '')).startswith('ruby/setup-ruby@')]
+        self.assertEqual(len(setup), 1)
+        self.assertLess(setup[0], rspec - 1)
         # The lint: after setup-ruby's install, before anything runs under Bundler.
         lint = yaml_lite.load((WORKFLOWS / 'hyper-test-ruby.yml').read_text())['jobs']['test']['steps']
         proof = self._index(lint, 'Bundler took the pinned companion')
