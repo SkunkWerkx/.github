@@ -11,6 +11,7 @@ from unittest.mock import patch
 import zipfile
 
 from test_hyper_config import MINIMAL, write_config
+import workflow_steps
 
 SCRIPTS = Path(__file__).resolve().parent
 
@@ -320,7 +321,7 @@ class WorkflowTests(unittest.TestCase):
 
     def test_smokes_and_lint_inputs_gate_their_steps(self):
         import yaml_lite
-        workflow = yaml_lite.load((SCRIPTS.parent / 'workflows/hyper-test-c.yml').read_text())
+        workflow = workflow_steps.workflow(SCRIPTS.parent / 'workflows/hyper-test-c.yml')
         inputs = workflow['on']['workflow_call']['inputs']
         self.assertEqual(set(inputs), {'mode', 'smokes', 'lint'})
         for name in ('smokes', 'lint'):

@@ -10,6 +10,7 @@ import subprocess
 import tempfile
 import unittest
 import unittest.mock
+import workflow_steps
 
 WORKFLOWS = Path(__file__).resolve().parents[1] / 'workflows'
 
@@ -21,6 +22,29 @@ def load_script(name):
     return module
 
 
+def load_workflow(name):
+    """(text, parsed) of one Forge workflow."""
+    import yaml_lite
+    text = workflow_steps.text(WORKFLOWS / name)
+    return text, workflow_steps.workflow(WORKFLOWS / name)
+
+
+def step_named(name, step, job=None):
+    """The one step called `step` in the workflow (in `job`, or in whichever job has it)."""
+    jobs = load_workflow(name)[1]['jobs']
+    found = [s for key, body in jobs.items() if job in (None, key)
+             for s in body.get('steps', []) if s.get('name') == step]
+    if len(found) != 1:
+        raise AssertionError(f'{name}: {len(found)} steps named {step!r}')
+    return found[0]
+
+
+def shell_of(job, step):
+    """The shell a `run` step gets: its own, or the job's `defaults.run.shell`. None is the
+    runner's default, which differs by OS."""
+    return step.get('shell') or ((job.get('defaults') or {}).get('run') or {}).get('shell')
+
+
 class PieAcceptanceContracts(unittest.TestCase):
     """hyper-pie-acceptance.yml: PIE installs the released zips on every platform and minor, from
     a leg holding PHP and the pinned PIE only, then a fresh PHP checks the extension."""
@@ -28,8 +52,8 @@ class PieAcceptanceContracts(unittest.TestCase):
 
     def setUp(self):
         import yaml_lite
-        self.text = self.PATH.read_text()
-        self.workflow = yaml_lite.load(self.text)
+        self.text = workflow_steps.text(self.PATH)
+        self.workflow = workflow_steps.workflow(self.PATH)
         self.steps = self.workflow['jobs']['install']['steps']
 
     def test_macos_php_comes_from_a_trusted_tap(self):
@@ -64,10 +88,8 @@ class PieAcceptanceContracts(unittest.TestCase):
         php_ext_package = load_script('php_ext_package')
         minors = ' '.join(php_ext_package.MINORS)
         import yaml_lite
-        native = yaml_lite.load((WORKFLOWS / 'hyper-build-native.yml').read_text())['on']['workflow_call']['inputs']
-        extension = yaml_lite.load((WORKFLOWS / 'hyper-build-php-extension.yml').read_text())['on']['workflow_call']['inputs']
+        extension = workflow_steps.workflow(WORKFLOWS / 'hyper-build-php-extension.yml')['on']['workflow_call']['inputs']
         self.assertEqual(self.workflow['on']['workflow_call']['inputs']['minors']['default'], minors)
-        self.assertEqual(native['php_versions']['default'], minors)
         self.assertEqual(extension['php_versions']['default'], minors)
 
     def test_every_platform_on_every_minor(self):
@@ -101,7 +123,7 @@ class PieAcceptanceContracts(unittest.TestCase):
                 self.assertRegex(run, r'pie_acceptance\.sh"? "\$[A-Za-z_]+" "\$[A-Za-z_]+" "?\$?/?[A-Za-z_.]+"? '
                                       r'"\$PACKAGE" "\$EXTENSION" "\$PACKAGE_VERSION" "\$REPOSITORY" "\$ENTRY_SHA256" "\$COMPANIONS"')
         self.assertIn('alpine:3.24', self.step('Install with PIE, then check from a fresh PHP (Alpine)')['run'])
-        script = (WORKFLOWS.parent / 'scripts/pie_acceptance.sh').read_text()
+        script = workflow_steps.text(WORKFLOWS.parent / 'scripts/pie_acceptance.sh')
         self.assertIn('release_tag="v$package_version"', script)
         self.assertIn('install --no-interaction "$@" "$package:$release_tag"', script)
         self.assertIn('repository:add "$@" vcs "$repository"', script)
@@ -130,7 +152,7 @@ class PieAcceptanceContracts(unittest.TestCase):
                         'Install with PIE, then check from a fresh PHP (Alpine)'):
             self.assertLess(names.index("Fetch this leg's zip from the Release, and verify it"), names.index(install))
         self.assertEqual(self.workflow['jobs']['install']['permissions']['attestations'], 'read')
-        php = (WORKFLOWS.parent / 'scripts/pie_acceptance.php').read_text()
+        php = workflow_steps.text(WORKFLOWS.parent / 'scripts/pie_acceptance.php')
         self.assertIn("hash_file('sha256', $file) === $entrySha256", php)
         self.assertIn("ini_get('extension_dir')", php)
 
@@ -143,12 +165,12 @@ class PieAcceptanceContracts(unittest.TestCase):
         self.assertIn('-e COMPOSER_AUTH ', self.step('Install with PIE, then check from a fresh PHP (Alpine)')['run'])
         self.assertEqual(self.text.count('COMPOSER_AUTH'), 3)
         self.assertNotRegex(self.text, r'(echo|printf|cat)[^\n]*COMPOSER_AUTH')
-        script = (WORKFLOWS.parent / 'scripts/pie_acceptance.sh').read_text()
+        script = workflow_steps.text(WORKFLOWS.parent / 'scripts/pie_acceptance.sh')
         self.assertNotIn('COMPOSER_AUTH', script)
         self.assertNotIn('set -x', script)
 
     def test_the_checks_are_the_corpus_vectors(self):
-        php = (WORKFLOWS.parent / 'scripts/pie_acceptance.php').read_text()
+        php = workflow_steps.text(WORKFLOWS.parent / 'scripts/pie_acceptance.php')
         self.assertIn("const V5_EXPECT = '2ed6657d-e927-568b-95e1-2665a8aea6a2';", php)
         self.assertIn("const SQL_ORDER = '07060504-0908-0080-8000-017f22e279b0';", php)
         self.assertIn('phpversion($extension) === $version', php)
@@ -196,7 +218,7 @@ class PieAcceptanceContracts(unittest.TestCase):
             self.assertEqual((companions['type'], companions['default']), ('string', ''))
         # The list is the consumer's block's, or the input when there is none (the companions job).
         self.assertEqual(self.workflow['jobs']['install']['env']['COMPANIONS'], '${{ needs.companions.outputs.companions }}')
-        script = (WORKFLOWS.parent / 'scripts/pie_acceptance.sh').read_text()
+        script = workflow_steps.text(WORKFLOWS.parent / 'scripts/pie_acceptance.sh')
         self.assertIn('companions=${9:-}', script)
         loop = script.index('for companion in $companions; do')
         self.assertIn('"$pie_php" "$phar" install --no-interaction "$@" "$companion"', script)
@@ -211,8 +233,8 @@ class PhpExtensionContracts(unittest.TestCase):
 
     def setUp(self):
         import yaml_lite
-        self.text = self.PATH.read_text()
-        self.workflow = yaml_lite.load(self.text)
+        self.text = workflow_steps.text(self.PATH)
+        self.workflow = workflow_steps.workflow(self.PATH)
         self.jobs = self.workflow['jobs']
         self.steps = self.jobs['build']['steps']
 
@@ -238,7 +260,7 @@ class PhpExtensionContracts(unittest.TestCase):
         for needle in ('php_macos_x86_64', 'osx-x64', 'x86_64-apple-darwin', 'Rosetta'):
             with self.subTest(needle=needle):
                 self.assertNotIn(needle, self.text)
-                self.assertNotIn(needle, (WORKFLOWS / 'hyper-pie-acceptance.yml').read_text())
+                self.assertNotIn(needle, workflow_steps.text(WORKFLOWS / 'hyper-pie-acceptance.yml'))
         self.assertFalse((WORKFLOWS.parent / 'scripts/php_macos_x86_64.sh').exists())
 
     def test_inputs(self):
@@ -270,7 +292,7 @@ class PhpExtensionContracts(unittest.TestCase):
         self.assertIn('PHP_ZTS', check['run'])
         names = [step.get('name') for step in self.steps]
         self.assertLess(names.index("The leg's PHP is its thread safety"), names.index('Build the extension'))
-        script = self.MUSL.read_text()
+        script = workflow_steps.text(self.MUSL)
         self.assertIn('ts=${8:-nts}', script)
         self.assertIn('"php:$minor-zts-alpine"', script)
         self.assertIn('PHP_ZTS', script)
@@ -298,7 +320,7 @@ class PhpExtensionContracts(unittest.TestCase):
         self.assertIs(build['strategy']['fail-fast'], False)
 
     def test_the_tag_reaches_only_the_packer_and_the_bare_version_only_the_load_check(self):
-        texts = (self.text, self.MUSL.read_text())
+        texts = (self.text, workflow_steps.text(self.MUSL))
         for text in texts:
             text = text.replace('\\\n', ' ')  # shell line continuations
             packs = re.findall(r'php_ext_package\.py"? pack[^\n]*', text)
@@ -316,7 +338,7 @@ class PhpExtensionContracts(unittest.TestCase):
                       'release_tag=v$package_version', '      release_tag:', '`release_tag`'):
             rest = rest.replace(known, '')
         self.assertNotIn('release_tag', rest)
-        check = (WORKFLOWS.parent / 'scripts/php_ext_load_check.php').read_text()
+        check = workflow_steps.text(WORKFLOWS.parent / 'scripts/php_ext_load_check.php')
         self.assertIn('phpversion($crate)', check)
         self.assertIn('!== $want', check)
 
@@ -329,9 +351,12 @@ class PhpExtensionContracts(unittest.TestCase):
         self.assertEqual(steps[0]['if'], "runner.os == 'Windows'")
         self.assertIn('abi_vectorcall', self.text)
         self.assertIn('rust-lang/rust#124485', self.text)
-        for other in ('hyper-build-native.yml', 'hyper-build-wheels.yml', 'hyper-build-static.yml'):
-            self.assertNotIn('RUSTC_BOOTSTRAP', (WORKFLOWS / other).read_text(), other)
-        self.assertNotIn('RUSTC_BOOTSTRAP', self.MUSL.read_text())
+        # hyper-build-wasm.yml's one build-std step is the only other (WasmToolchainContracts).
+        others = [p for p in sorted(WORKFLOWS.glob('*.yml')) if p.name not in (self.PATH.name, 'hyper-build-wasm.yml')]
+        self.assertGreater(len(others), 20)
+        for other in others:
+            self.assertNotIn('RUSTC_BOOTSTRAP', workflow_steps.text(other), other.name)
+        self.assertNotIn('RUSTC_BOOTSTRAP', workflow_steps.text(self.MUSL))
 
     def test_phpunit_runs_on_every_leg(self):
         test = self.step('Test the extension (composer test)')
@@ -341,7 +366,7 @@ class PhpExtensionContracts(unittest.TestCase):
         self.assertIn('if [ "$STUBS" = true ]; then export "${ENV_PREFIX}_CHECK_STUBS=1"; fi', test['run'])
         self.assertEqual(test['env']['STUBS'], '${{ matrix.stubs }}')
         self.assertEqual(self.jobs['build']['env']['ENV_PREFIX'], '${{ needs.version.outputs.env_prefix }}')
-        musl = self.MUSL.read_text()
+        musl = workflow_steps.text(self.MUSL)
         self.assertIn('php tools/run-tests.php', musl)
         self.assertEqual(self.step('Build, load-check, test and pack on Alpine')['if'], "matrix.kind == 'musl'")
 
@@ -350,14 +375,14 @@ class PhpExtensionContracts(unittest.TestCase):
     def test_no_crate_name_is_hard_coded_in_the_suite_variables(self):
         for path in (self.PATH, self.MUSL):
             with self.subTest(path=path.name):
-                self.assertNotIn('HYPERUUID_', path.read_text())
+                self.assertNotIn('HYPERUUID_', workflow_steps.text(path))
 
     def test_the_suite_variable_prefix_is_derived_from_the_crate_the_same_way_in_both(self):
         version = next(s for s in self.jobs['version']['steps'] if s.get('id') == 'version')
         self.assertIn(f'env_prefix=$({self.DERIVE})', version['run'])
         self.assertEqual(self.jobs['version']['outputs']['env_prefix'],
                          '${{ steps.version.outputs.env_prefix }}')
-        musl = self.MUSL.read_text()
+        musl = workflow_steps.text(self.MUSL)
         self.assertIn('env_prefix=$(' + self.DERIVE.replace('$CRATE', '$crate') + ')', musl)
         self.assertIn('-e "${env_prefix}_PHP_EXTENSION=/ext/$crate.so"', musl)
         for crate, prefix in (('hyperuuid', 'HYPERUUID'), ('hypercast', 'HYPERCAST'),
@@ -388,7 +413,7 @@ class PhpExtensionContracts(unittest.TestCase):
         # (src/File/Sudo.php) is: extension_dir not writable, not root, no terminal -> refuse.
         # Under exactly that condition the script re-runs itself as root before any PIE call,
         # so PIE's per-user repositories, cache and ini writes all happen as one user.
-        script = (WORKFLOWS.parent / 'scripts/pie_acceptance.sh').read_text()
+        script = workflow_steps.text(WORKFLOWS.parent / 'scripts/pie_acceptance.sh')
         guard = ('if [ "$(id -u)" != 0 ] && [ ! -t 0 ] '
                  '&& [ ! -w "$("$target_php" -r \'echo ini_get("extension_dir");\')" ]; then')
         self.assertIn(guard, script)
@@ -412,16 +437,16 @@ class PhpExtensionContracts(unittest.TestCase):
     def test_the_build_is_the_crate_php_ext_alias(self):
         for name in ('Build the extension', 'Build the extension (Windows)'):
             self.assertIn('cargo php-ext', self.step(name)['run'], name)
-        self.assertIn('cargo php-ext', self.MUSL.read_text())
+        self.assertIn('cargo php-ext', workflow_steps.text(self.MUSL))
         # `--features php` is clippy's only (below); every build of the crate is the alias. A
         # companion's build is php_ext_companions.py's, against the companion's own manifest.
         self.assertEqual(self.text.count('--features php'), 1)
-        self.assertNotIn('--features php', self.MUSL.read_text())
+        self.assertNotIn('--features php', workflow_steps.text(self.MUSL))
         self.assertNotIn('cargo rustc', self.text)
-        self.assertNotIn('cargo rustc', self.MUSL.read_text())
+        self.assertNotIn('cargo rustc', workflow_steps.text(self.MUSL))
 
     def test_clippy_runs_over_the_php_feature_on_the_stub_leg(self):
-        # check-core lints every other feature set but can't build this one (PHP headers and
+        # hyper-core.yml's clippy lints every other feature set but can't build this one (PHP headers and
         # libclang); the stub leg has both.
         clippy = self.step('Clippy over the extension (the php feature)')
         self.assertEqual(clippy['if'], "${{ inputs.mode != 'pr' && (matrix.stubs) }}")
@@ -437,32 +462,31 @@ class PhpExtensionContracts(unittest.TestCase):
                         names.index('Clippy over the extension (the php feature)'))
 
     def test_the_packer_is_told_the_crate_as_the_extension(self):
-        for text in (self.text, self.MUSL.read_text()):
+        for text in (self.text, workflow_steps.text(self.MUSL)):
             text = text.replace('\\\n', ' ')
             packs = re.findall(r'php_ext_package\.py"? pack[^\n]*', text)
             self.assertTrue(packs)
             for call in packs:
                 self.assertIn('--extension "$CRATE"', call)
         for name in ('php_ext_package.py', 'pie_asset_names.php', 'pie_acceptance.sh'):
-            self.assertNotIn("'hyperuuid'", (WORKFLOWS.parent / 'scripts' / name).read_text(), name)
-        self.assertNotIn('--exclude=php_ext.rs;', (WORKFLOWS / 'hyper-check-core.yml').read_text())
-        self.assertIn('--exclude=php_ext.rs --exclude-dir=php_ext', (WORKFLOWS / 'hyper-check-core.yml').read_text())
+            self.assertNotIn("'hyperuuid'", workflow_steps.text(WORKFLOWS.parent / 'scripts' / name), name)
+        # The allocator scan leaves the extension's sources out, file and directory, where it runs.
+        for name in ('hyper-core-checks.yml', 'hyper-core-proofs.yml'):
+            with self.subTest(workflow=name):
+                scan = step_named(name, 'assert the core links no allocator')['run']
+                self.assertNotIn('--exclude=php_ext.rs;', scan)
+                self.assertIn('--exclude=php_ext.rs --exclude-dir=php_ext', scan)
 
-    def test_native_calls_it_in_both_modes_and_runs_no_php_suite(self):
-        native = (WORKFLOWS / 'hyper-build-native.yml').read_text()
-        self.assertIn('  build-php-extension:\n    if: inputs.php\n', native)
-        job = native.split('  build-php-extension:\n', 1)[1]
-        for line in ('mode: ${{ inputs.mode }}', 'php_versions: ${{ inputs.php_versions }}',
-                     'php_floor_version: ${{ inputs.php_floor_version }}'):
-            self.assertIn(line, job)
-        import yaml_lite
-        inputs = yaml_lite.load(native)['on']['workflow_call']['inputs']
-        self.assertNotIn('php_version', inputs)
-        self.assertEqual(inputs['php_versions']['default'], '8.3 8.4 8.5')
-        suite = (WORKFLOWS.parent / 'actions/musl-suite/suite-musl.sh').read_text()
-        for text in (native, suite):
+    def test_no_other_workflow_runs_a_php_suite(self):
+        # PHP is built, loaded and tested here alone: no core or binding workflow, and no musl
+        # suite, sets PHP up or runs the retired ext-ffi suites.
+        suite = workflow_steps.text(WORKFLOWS.parent / 'actions/musl-suite/suite-musl.sh')
+        others = [p for p in sorted(WORKFLOWS.glob('hyper-core*.yml')) + sorted(WORKFLOWS.glob('hyper-test-*.yml'))]
+        self.assertEqual(len(others), 12)
+        for name, text in [(p.name, workflow_steps.text(p)) for p in others] + [('suite-musl.sh', suite)]:
             for gone in ('ext-ffi', 'ffi.enable', 'phpunit', 'setup-php', 'php/src/native', '--features php'):
-                self.assertNotIn(gone, text)
+                with self.subTest(file=name, gone=gone):
+                    self.assertNotIn(gone, text)
         self.assertNotIn('\n  php)', suite)
 
 
@@ -477,8 +501,8 @@ class PhpCompanionContracts(unittest.TestCase):
 
     def setUp(self):
         import yaml_lite
-        self.text = self.PATH.read_text()
-        self.workflow = yaml_lite.load(self.text)
+        self.text = workflow_steps.text(self.PATH)
+        self.workflow = workflow_steps.workflow(self.PATH)
         self.steps = self.workflow['jobs']['build']['steps']
         self.companions = load_script('php_ext_companions')
 
@@ -501,7 +525,7 @@ class PhpCompanionContracts(unittest.TestCase):
         self.assertTrue(unix['if'].endswith("&& (matrix.kind == 'glibc' || matrix.kind == 'macos')"))
         windows = self.step('Build the extension (Windows)')['run']
         self.assertIn('if ($env:COMPANIONS) {\n  python "../$env:FORGE_SCRIPTS/php_ext_companions.py"', windows)
-        musl = self.MUSL.read_text()
+        musl = workflow_steps.text(self.MUSL)
         self.assertIn('if [ -n "$COMPANIONS" ]; then\n      apk add --no-cache python3 >/dev/null\n'
                       '      python3 /forge/.github/scripts/php_ext_companions.py', musl)
         self.assertIn('for companion in ${COMPANIONS:-}; do', musl)
@@ -525,12 +549,12 @@ class PhpCompanionContracts(unittest.TestCase):
         # bootstrap variable: no second step carries it (the RUSTC_BOOTSTRAP contract above).
         self.assertLess(windows['run'].index('cargo php-ext'), windows['run'].index('php_ext_companions.py'))
         self.assertEqual(windows['env']['RUSTC_BOOTSTRAP'], '1')
-        self.assertNotIn('RUSTC_BOOTSTRAP', self.SCRIPT.read_text())
+        self.assertNotIn('RUSTC_BOOTSTRAP', workflow_steps.text(self.SCRIPT))
         names = [step.get('name') for step in self.steps]
         self.assertLess(names.index('Build the extension'), names.index('Build the companion extensions'))
         self.assertLess(names.index('Build the companion extensions'), names.index('Test the extension (composer test)'))
         self.assertEqual(sum('php_ext_companions.py' in str(step.get('run', '')) for step in self.steps), 2)
-        musl = self.MUSL.read_text()
+        musl = workflow_steps.text(self.MUSL)
         self.assertIn('-v "$build_dir:/out" -v "$forge_root:/forge:ro"', musl)
         self.assertLess(musl.index('    cargo php-ext\n'), musl.index('python3 /forge/.github/scripts/php_ext_companions.py'))
         self.assertIn('--out /out --target-root /companions', musl)
@@ -568,7 +592,7 @@ class PhpCompanionContracts(unittest.TestCase):
                 prefix = subprocess.run(['bash', '-c', derive], env={'CRATE': crate, 'PATH': os.environ['PATH']},
                                         capture_output=True, text=True, check=True).stdout
                 self.assertEqual(self.companions.env_name(crate), f'{prefix}_PHP_EXTENSION')
-        musl = self.MUSL.read_text()
+        musl = workflow_steps.text(self.MUSL)
         self.assertIn('companion_env+=(-e "$(' + derive.replace('$CRATE', '$companion') + ')'
                       '_PHP_EXTENSION=/ext/$companion.so")', musl)
         self.assertIn('"${companion_env[@]}"', musl)
@@ -602,7 +626,7 @@ class PhpCompanionContracts(unittest.TestCase):
                                   '--target-root', f'{tmp}/temp', '--env-file', str(env)])
             staged = Path(tmp, 'php-ext', self.companions.staged_name('hypercast')).resolve()
             self.assertEqual(staged.read_bytes(), b'ext')
-            self.assertEqual(env.read_text(), f'EXTENSION=/crate.so\nHYPERCAST_PHP_EXTENSION={staged.as_posix()}\n')
+            self.assertEqual(workflow_steps.text(env), f'EXTENSION=/crate.so\nHYPERCAST_PHP_EXTENSION={staged.as_posix()}\n')
             self.assertEqual(len(calls), 2)
             self.assertEqual(calls[1][calls[1].index('--target-dir') + 1],
                              str(Path(tmp, 'temp', 'companion-hypercast').resolve()))
@@ -618,9 +642,9 @@ class ProducerContracts(unittest.TestCase):
             return {'name': name, 'startedAt': f'2026-10-21T00:{start}:00Z',
                     'completedAt': f'2026-10-21T00:{end}:00Z', 'conclusion': 'success'}
         run = {'conclusion': 'success', 'startedAt': '2026-10-21T00:00:00Z', 'jobs': [
-            entry('build-native / build-static-libs', '00', '02'),
-            entry('build-native / build-native-android (android-arm64, aarch64)', '00', '01'),
-            entry('build-native / build-native-android (android-x64, x86_64)', '03', '04'),
+            entry('build-static / build-static-libs', '00', '02'),
+            entry('build-android / build-native-android (android-arm64, aarch64)', '00', '01'),
+            entry('build-android / build-native-android (android-x64, x86_64)', '03', '04'),
             entry('test-android', '10', '16'),
             entry('test-apple-mobile', '10', '30')]}
         result = {row['job']: row for row in module.summarize(run)}
@@ -631,13 +655,12 @@ class ProducerContracts(unittest.TestCase):
         self.assertEqual(result['test-apple-mobile']['modeled_finish_seconds'], 1320)
 
     def test_wasi_suite_runs_under_a_pinned_checksummed_wasmtime_with_the_repository_mounted(self):
-        import yaml_lite
-        workflow = yaml_lite.load((WORKFLOWS / 'hyper-check-core.yml').read_text())
+        _, workflow = load_workflow('hyper-core-checks.yml')
         self.assertIs(workflow['on']['workflow_call']['inputs']['wasi_tests']['default'], True)
-        job = workflow['jobs']['test-wasi']
-        self.assertEqual(job['if'], 'inputs.wasi_tests')
-        steps = {step.get('name'): step for step in job['steps']}
+        steps = {step.get('name'): step for step in workflow['jobs']['checks']['steps']}
         install = next(step for name, step in steps.items() if name and name.startswith('Install wasmtime '))
+        for step in (install, steps['cargo test for wasm32-wasip1 under wasmtime']):
+            self.assertEqual(step['if'], "inputs.wasi_tests && matrix.arch == 'x64'")
         version = install['env']['WASMTIME_VERSION']
         self.assertRegex(version, r'^\d+\.\d+\.\d+$')
         self.assertEqual(install['name'], f'Install wasmtime {version}')
@@ -649,28 +672,30 @@ class ProducerContracts(unittest.TestCase):
         self.assertIn('cargo test --target wasm32-wasip1', run)
 
     def test_every_composite_job_checks_out_the_executing_forge_revision(self):
-        for name in ('hyper-build-native.yml', 'hyper-build-wasm.yml',
-                     'hyper-build-wheels.yml', 'hyper-build-static.yml',
-                     'hyper-test-swift-static.yml', 'hyper-test-c.yml'):
-            path = WORKFLOWS / name
-            self.assertTrue(path.exists(), name)
-            text = path.read_text()
-            self.assertNotRegex(text, r'uses: SkunkWerkx/\.github/\.github/actions/')
-            jobs = re.split(r'\n  [\w-]+:\n', text.split('\njobs:\n', 1)[1])
+        calling = 0
+        for path in sorted(WORKFLOWS.glob('hyper-*.yml')):
+            name = path.name
+            self.assertNotRegex(workflow_steps.text(path), r'uses: SkunkWerkx/\.github/\.github/actions/')
+            # The workflow's own text: the jobs are split by their keys, which an action's
+            # text (workflow_steps.text appends it) would add to.
+            jobs = re.split(r'\n  [\w-]+:\n', path.read_text().split('\njobs:\n', 1)[1])
             for body in jobs:
                 if 'uses: ./.hyperforge/.github/actions/' not in body:
                     continue
-                self.assertIn('ref: ${{ job.workflow_sha }}', body)
-                self.assertIn('path: .hyperforge', body)
-                self.assertLess(body.index('ref: ${{ job.workflow_sha }}'),
-                                body.index('uses: ./.hyperforge/.github/actions/'))
+                calling += 1
+                with self.subTest(workflow=name):
+                    self.assertIn('ref: ${{ job.workflow_sha }}', body)
+                    self.assertIn('path: .hyperforge', body)
+                    self.assertLess(body.index('ref: ${{ job.workflow_sha }}'),
+                                    body.index('uses: ./.hyperforge/.github/actions/'))
+        self.assertGreater(calling, 30)
 
     def test_every_third_party_action_is_pinned_to_a_commit(self):
         # A tag can be moved after the fact; a commit cannot. The trailing comment is the
         # version Dependabot reads and rewrites when it bumps the pin.
         uses = re.compile(r'^\s*(?:- )?uses:\s*(\S+)(.*)$', re.M)
         for path in sorted(WORKFLOWS.parent.glob('**/*.yml')):
-            for ref, comment in uses.findall(path.read_text()):
+            for ref, comment in uses.findall(workflow_steps.text(path)):
                 if ref.startswith('./'):
                     continue
                 with self.subTest(path=path.name, ref=ref):
@@ -678,16 +703,33 @@ class ProducerContracts(unittest.TestCase):
                     self.assertRegex(comment, r'^ # \S+$')
 
     def test_missing_or_mutable_forge_revision_fails_before_checkout(self):
-        text = (WORKFLOWS / 'hyper-build-native.yml').read_text()
-        self.assertIn('- name: Validate Forge workflow revision', text)
-        tail = text.split('- name: Validate Forge workflow revision\n', 1)[1]
-        block = tail.split('        run: |\n', 1)[1]
-        lines = []
-        for line in block.splitlines():
-            if line and not line.startswith('          '):
-                break
-            lines.append(line[10:])
-        script = '\n'.join(lines)
+        # Every job that validates the revision does so before it checks the Forge out, and the
+        # guard is one script: a full commit SHA or nothing.
+        marker = '- name: Validate Forge workflow revision\n'
+        scripts, validating = set(), 0
+        for path in sorted(WORKFLOWS.glob('hyper-*.yml')):
+            jobs = re.split(r'\n  [\w-]+:\n', path.read_text().split('\njobs:\n', 1)[1])
+            for body in jobs:
+                if marker not in body:
+                    continue
+                validating += 1
+                with self.subTest(workflow=path.name):
+                    self.assertEqual(body.count(marker), 1)
+                    self.assertLess(body.index(marker), body.index('ref: ${{ job.workflow_sha }}'))
+                    block = body.split(marker, 1)[1].split('        run: |\n', 1)[1]
+                    lines = []
+                    for line in block.splitlines():
+                        if line and not line.startswith('          '):
+                            break
+                        lines.append(line[10:])
+                    scripts.add('\n'.join(lines).strip())
+        self.assertGreater(validating, 30)
+        self.assertEqual(len(scripts), 1, scripts)
+        for name in ('hyper-core.yml', 'hyper-core-checks.yml', 'hyper-test-csharp.yml', 'hyper-test-java.yml',
+                     'hyper-test-typescript.yml', 'hyper-test-ruby.yml', 'hyper-test-python.yml',
+                     'hyper-test-r.yml', 'hyper-test-swift.yml', 'hyper-test-go.yml'):
+            self.assertIn(marker, workflow_steps.text(WORKFLOWS / name), name)
+        script = scripts.pop()
         for sha, wanted in (('a' * 40, 0), ('', 1), ('master', 1), ('a' * 39, 1)):
             result = subprocess.run(['bash', '-c', script],
                                     env={**os.environ, 'FORGE_WORKFLOW_SHA': sha},
@@ -701,7 +743,7 @@ class ProducerContracts(unittest.TestCase):
         checkout = '      - name: Check out the exact executing Forge revision\n'
         for name in ('hyper-pack-crate.yml', 'hyper-pack-maven.yml', 'hyper-pack-nuget.yml',
                      'hyper-publish-crate.yml', 'hyper-publish-maven.yml'):
-            text = (WORKFLOWS / name).read_text()
+            text = workflow_steps.text(WORKFLOWS / name)
             with self.subTest(workflow=name):
                 self.assertEqual(text.count(checkout), 1)
                 self.assertEqual(text.count(guard), 1)
@@ -712,34 +754,13 @@ class ProducerContracts(unittest.TestCase):
                 self.assertIn('[[ "$FORGE_SHA" =~ ^[0-9a-f]{40}$ ]]', block)
                 self.assertIn('[ "$FORGE_REPOSITORY" = SkunkWerkx/.github ]', block)
 
-    def test_native_leaves_the_static_android_and_swift_static_producers_to_the_caller(self):
-        import yaml_lite
-        text = (WORKFLOWS / 'hyper-build-native.yml').read_text()
-        workflow = yaml_lite.load(text)
-        inputs = workflow['on']['workflow_call']['inputs']
-        # Every caller runs these producers as top-level jobs of its own, so that Apple and
-        # Android tests start when their artifacts exist; a nested copy here has no user.
-        for gone in ('static_libs_artifact', 'swift_static_tests', 'android_shared_artifact',
-                     'apple_mobile', 'android', 'swift_floor_version'):
-            self.assertNotIn(gone, inputs)
-            self.assertNotIn(f'inputs.{gone}', text)
-        self.assertEqual(set(workflow['jobs']),
-                         {'build-native', 'build-native-osx-x64', 'build-native-musl',
-                          'build-php-extension'})
-        for producer in ('hyper-build-static.yml', 'hyper-build-android.yml',
-                         'hyper-test-swift-static.yml'):
-            self.assertNotIn(f'uses: ./.github/workflows/{producer}', text)
-        # Local suites still build their own fresh archives.
-        local = text.split('- name: Build this leg\'s static libraries', 1)[1].split('\n      #', 1)[0]
-        self.assertIn('inputs.static_libs', local)
-
     def test_extracted_producers_keep_packaging_artifact_contracts(self):
         static = WORKFLOWS / 'hyper-build-static.yml'
         android = WORKFLOWS / 'hyper-build-android.yml'
         self.assertTrue(static.exists())
         self.assertTrue(android.exists())
-        self.assertIn('upload: "true"', static.read_text())
-        text = android.read_text()
+        self.assertIn('upload: "true"', workflow_steps.text(static))
+        text = workflow_steps.text(android)
         for value in ('android-arm64', 'android-x64', 'max-page-size=16384',
                       'name: native-${{ matrix.rid }}', 'actions/attest-build-provenance@'):
             self.assertIn(value, text)
@@ -747,7 +768,7 @@ class ProducerContracts(unittest.TestCase):
 
 class PrepareReleaseContracts(unittest.TestCase):
     def setUp(self):
-        self.text = (WORKFLOWS / 'hyper-prepare-release.yml').read_text()
+        self.text = workflow_steps.text(WORKFLOWS / 'hyper-prepare-release.yml')
 
     def test_node_is_set_up_only_when_a_typescript_package_exists(self):
         self.assertRegex(self.text, r"(?s)- uses: actions/setup-node@[0-9a-f]{40} # v[\d.]+\n"
@@ -766,7 +787,7 @@ class PrepareReleaseContracts(unittest.TestCase):
         # wherever the R package is built; it is gitignored, so prepare-release has nothing
         # to regenerate there and nothing to commit. The header names why; no step touches it.
         import yaml_lite
-        steps = yaml_lite.load(self.text)['jobs']['prepare-release']['steps']
+        steps = workflow_steps.workflow(WORKFLOWS / 'hyper-prepare-release.yml')['jobs']['prepare-release']['steps']
         runs = '\n'.join(s.get('run', '') for s in steps)
         self.assertNotIn('vendor.sh', runs)
         self.assertNotIn('r/src/rust', runs)
@@ -787,7 +808,7 @@ class PrepareReleaseContracts(unittest.TestCase):
         # napi bakes package.json's version into binding.js's version-mismatch check, so a
         # bump without a rebuild fails every Node leg's wrapper guard on the release-mode run.
         import yaml_lite
-        steps = yaml_lite.load(self.text)['jobs']['prepare-release']['steps']
+        steps = workflow_steps.workflow(WORKFLOWS / 'hyper-prepare-release.yml')['jobs']['prepare-release']['steps']
         names = [s.get('name', '') for s in steps]
         bump = names.index('Bump every committed manifest to the version')
         commit = names.index('Commit and push if anything actually changed')
@@ -807,55 +828,54 @@ class PrepareReleaseContracts(unittest.TestCase):
 
 class GoTranslatedCoreContracts(unittest.TestCase):
     """The Go binding carries the core as committed Go source translated by wasm2go: no cgo,
-    no committed archive, one test step per leg right after the Rust steps, and its wasm
-    suites and core-freshness check in the jobs that own those toolchains."""
+    no committed archive, one suite step per leg, and its wasm suites and core-freshness check
+    in the jobs that own those toolchains."""
     @classmethod
     def setUpClass(cls):
         import yaml_lite
-        cls.native_text = (WORKFLOWS / 'hyper-build-native.yml').read_text()
-        cls.native = yaml_lite.load(cls.native_text)
-        cls.wasm_text = (WORKFLOWS / 'hyper-build-wasm.yml').read_text()
-        cls.wasm = yaml_lite.load(cls.wasm_text)
-        cls.check_text = (WORKFLOWS / 'hyper-check-core.yml').read_text()
-        cls.check = yaml_lite.load(cls.check_text)
-        cls.prepare_text = (WORKFLOWS / 'hyper-prepare-release.yml').read_text()
-        cls.prepare = yaml_lite.load(cls.prepare_text)
+        cls.go_text = workflow_steps.text(WORKFLOWS / 'hyper-test-go.yml')
+        cls.go = workflow_steps.workflow(WORKFLOWS / 'hyper-test-go.yml')
+        cls.wasm_text = workflow_steps.text(WORKFLOWS / 'hyper-build-wasm.yml')
+        cls.wasm = workflow_steps.workflow(WORKFLOWS / 'hyper-build-wasm.yml')
+        cls.prepare_text = workflow_steps.text(WORKFLOWS / 'hyper-prepare-release.yml')
+        cls.prepare = workflow_steps.workflow(WORKFLOWS / 'hyper-prepare-release.yml')
 
     @staticmethod
     def describe(step):
         return ' '.join(str(step.get(k, '')) for k in ('name', 'uses', 'run', 'working-directory', 'with', 'env'))
 
-    def test_go_runs_without_cgo_right_after_the_rust_compile_steps(self):
-        steps = self.native['jobs']['build-native']['steps']
-        go = [i for i, s in enumerate(steps) if s.get('working-directory') == 'go' and 'go test' in s.get('run', '')]
+    def test_go_runs_without_cgo_on_the_desktop_legs_and_alpine(self):
+        steps = self.go['jobs']['test']['steps']
+        # The suite is the one `go test` no linter tier gates.
+        go = [i for i, s in enumerate(steps) if s.get('working-directory') == 'go' and 'go test' in s.get('run', '')
+              and 'if' not in s]
         self.assertEqual(len(go), 1, 'one Go test step on the desktop legs')
         step = steps[go[0]]
+        self.assertEqual(step['name'], 'Test Go bindings, the translated core')
         self.assertEqual(step['env']['CGO_ENABLED'], '0')
-        self.assertIn('inputs.go', step['if'])
-        collect = next(i for i, s in enumerate(steps) if s.get('id') == 'native_lib')
-        first_java = next(i for i, s in enumerate(steps) if 'setup-java' in s.get('uses', ''))
-        self.assertLess(collect, go[0])
-        self.assertLess(go[0], first_java, 'Go runs ahead of every binding that has already shipped')
-        setup = steps[go[0] - 1]
-        self.assertIn('actions/setup-go@', setup['uses'])
-        self.assertEqual(setup['with']['go-version-file'], 'go/go.mod')
-        self.assertNotIn('llvm-mingw', self.native_text)
+        setup = [i for i, s in enumerate(steps) if 'actions/setup-go@' in s.get('uses', '')]
+        self.assertEqual(len(setup), 1)
+        self.assertLess(setup[0], go[0])
+        self.assertNotIn('if', steps[setup[0]])
+        self.assertEqual(steps[setup[0]]['with']['go-version-file'], '${{ inputs.go_version_file }}')
+        self.assertEqual(self.go['on']['workflow_call']['inputs']['go_version_file']['default'], 'go/go.mod')
+        self.assertNotIn('llvm-mingw', self.go_text)
         # On Alpine the suite runs once, on the floor image go.mod names, with CGO_ENABLED=0 and
         # no C toolchain: nothing links, so the run proves the OS source and the CPU-feature read
-        # on musl. It leads the musl suites as it leads the desktop job's.
-        musl = self.native['jobs']['build-native-musl']['steps']
+        # on musl.
+        musl = self.go['jobs']['test-musl']['steps']
         go_musl = [i for i, s in enumerate(musl) if str(s.get('with', {}).get('binding')) == 'go']
         self.assertEqual(len(go_musl), 1)
         self.assertEqual(musl[go_musl[0]]['with']['image'], '${{ steps.images.outputs.go }}')
-        self.assertIn('inputs.go', musl[go_musl[0]]['if'])
+        self.assertEqual([i for i, s in enumerate(musl) if 'on Alpine' in s.get('name', '')], go_musl)
         images = next(i for i, s in enumerate(musl) if s.get('id') == 'images')
-        first_other = next(i for i, s in enumerate(musl) if 'on Alpine' in s.get('name', '') and i != go_musl[0] and i > images)
         self.assertLess(images, go_musl[0])
-        self.assertLess(go_musl[0], first_other, 'Go leads the musl suites')
-        self.assertIn('go=golang:$(sed -n \'s/^go \\([0-9]*\\.[0-9]*\\).*/\\1/p\' go/go.mod)-alpine', self.native_text)
-        self.assertNotIn('build-base', self.native_text)
-        self.assertNotIn('go/staticlib', self.native_text)
-        self.assertNotIn('CGO_ENABLED: "1"', self.native_text)
+        self.assertEqual(musl[images]['env']['GO_MOD'], '${{ inputs.go_version_file }}')
+        self.assertIn('minor=$(sed -n \'s/^go \\([0-9]*\\.[0-9]*\\).*/\\1/p\' "$GO_MOD")', musl[images]['run'])
+        self.assertIn('echo "go=golang:$minor-alpine" >> "$GITHUB_OUTPUT"', musl[images]['run'])
+        self.assertNotIn('build-base', self.go_text)
+        self.assertNotIn('go/staticlib', self.go_text)
+        self.assertNotIn('CGO_ENABLED: "1"', self.go_text)
 
     def test_go_wasm_suite_runs_three_runtimes_and_the_browser_page(self):
         inputs = self.wasm['on']['workflow_call']['inputs']
@@ -929,8 +949,9 @@ class GoTranslatedCoreContracts(unittest.TestCase):
         self.assertEqual(upload['with']['path'], 'node-wasm32-wasip1/')
         self.assertEqual(upload['with']['if-no-files-found'], 'error')
         self.assertLess(names.index(attest.get('name') or attest['uses']), names.index(upload.get('name') or upload['uses']))
+
     def test_lint_go_sweeps_checks_the_core_and_races(self):
-        steps = self.check['jobs']['lint-go']['steps']
+        steps = self.go['jobs']['test']['steps']
         text = ' '.join(self.describe(s) for s in steps)
         self.assertNotIn('check_go_archives', text)
         sweep = next(s for s in steps if s.get('name') == 'Cross-compile sweep')
@@ -978,21 +999,20 @@ class GoTranslatedCoreContracts(unittest.TestCase):
         self.assertLess(steps[commit]['run'].index(add), steps[commit]['run'].index('git diff --cached --quiet'))
 
 
-class BuildNativeContracts(unittest.TestCase):
-    """The TypeScript (napi-rs) and R legs: off by default, so a caller without either
-    binding runs exactly the steps it ran before, and guarded like every other binding."""
-    BASE = "matrix.shard != 'swift-ruby' && !cancelled() && steps.native_lib.conclusion == 'success'"
+class TypeScriptAndRContracts(unittest.TestCase):
+    """hyper-test-typescript.yml (napi-rs) and hyper-test-r.yml: each binding's inputs, and its
+    steps on the desktop legs, on osx-x64 and on Alpine, behind the job's own toggle."""
+    PURPOSE = "github.event.inputs.purpose == 'release'"
     WRAPPERS = ('git diff --exit-code -- typescript/index.js typescript/index.d.ts '
                 'typescript/binding.js typescript/binding.d.ts')
 
     @classmethod
     def setUpClass(cls):
-        import yaml_lite
-        cls.text = (WORKFLOWS / 'hyper-build-native.yml').read_text()
-        cls.workflow = yaml_lite.load(cls.text)
+        cls.text, cls.workflow = load_workflow('hyper-test-typescript.yml')
         cls.inputs = cls.workflow['on']['workflow_call']['inputs']
         cls.jobs = cls.workflow['jobs']
-        cls.suite = (WORKFLOWS.parent / 'actions' / 'musl-suite' / 'suite-musl.sh').read_text()
+        cls.r_text, cls.r = load_workflow('hyper-test-r.yml')
+        cls.suite = workflow_steps.text(WORKFLOWS.parent / 'actions' / 'musl-suite' / 'suite-musl.sh')
 
     def steps(self, job):
         return self.jobs[job]['steps']
@@ -1001,69 +1021,77 @@ class BuildNativeContracts(unittest.TestCase):
     def describe(step):
         return ' '.join(str(step.get(k, '')) for k in ('name', 'uses', 'run', 'working-directory', 'with'))
 
-    def test_new_inputs_exist_with_their_defaults(self):
-        wanted = {'node': False, 'r': False, 'node_version': '26',
-                  'node_floor_versions': '22 24', 'bun_version': 'latest',
-                  'r_version': 'release', 'r_floor_version': 'oldrel'}
-        for name, default in wanted.items():
-            with self.subTest(input=name):
-                self.assertIn(name, self.inputs)
-                self.assertIs(self.inputs[name]['required'], False)
-                self.assertEqual(self.inputs[name]['default'], default)
-                self.assertIn('description', self.inputs[name])
+    def test_inputs_exist_with_their_defaults(self):
+        # Each binding's own workflow runs it unless the caller turns it off.
+        r_inputs = self.r['on']['workflow_call']['inputs']
+        wanted = ((self.inputs, {'node': True, 'node_version': '26', 'node_floor_versions': '22 24',
+                                 'bun_version': 'latest'}),
+                  (r_inputs, {'r': True, 'r_version': 'release', 'r_floor_version': 'oldrel'}))
+        for inputs, defaults in wanted:
+            for name, default in defaults.items():
+                with self.subTest(input=name):
+                    self.assertIn(name, inputs)
+                    self.assertIs(inputs[name]['required'], False)
+                    self.assertEqual(inputs[name]['default'], default)
+                    self.assertIn('description', inputs[name])
+            self.assertNotIn('eight languages', inputs['mode']['description'])
         self.assertEqual(self.inputs['node']['type'], 'boolean')
-        self.assertEqual(self.inputs['r']['type'], 'boolean')
-        self.assertIn('every language the consumer enables', self.inputs['mode']['description'])
-        self.assertNotIn('eight languages', self.inputs['mode']['description'])
+        self.assertEqual(r_inputs['r']['type'], 'boolean')
 
-    def test_every_node_step_in_the_matrix_carries_the_binding_guard(self):
-        node = [s for s in self.steps('build-native')
-                if re.search(r'setup-node|setup-bun|typescript|node-\$\{\{', self.describe(s))]
+    def test_every_node_job_carries_the_binding_guard(self):
+        self.assertEqual(self.jobs['test']['if'], 'inputs.node')
+        for job in ('test-musl', 'test-osx-x64'):
+            self.assertEqual(self.jobs[job]['if'], "inputs.node && inputs.mode != 'pr'", job)
+        self.assertEqual(set(self.jobs), {'test', 'test-musl', 'test-osx-x64'})
+        steps = self.steps('test')
+        node = [s for s in steps if re.search(r'setup-node|setup-bun|typescript|node-\$\{\{', self.describe(s))]
         self.assertGreaterEqual(len(node), 5)
+        # Node and Bun come before the build, which installs with Bun; the suites, the upload
+        # and the attestation follow it.
+        build = next(i for i, s in enumerate(steps) if s.get('id') == 'node_addon')
         for step in node:
             with self.subTest(step=step.get('name') or step.get('uses')):
-                self.assertIn(self.BASE, step['if'])
-                self.assertIn('inputs.node', step['if'])
-        for step in node:
-            # Bun comes before the build, which installs with it.
-            if step.get('id') != 'node_addon' and not re.search('setup-(node|bun)', step.get('uses', '')):
-                with self.subTest(after_build=step.get('name') or step.get('uses')):
-                    self.assertIn("steps.node_addon.conclusion == 'success'", step['if'])
+                if re.search('setup-(node|bun)', step.get('uses', '')):
+                    self.assertLess(steps.index(step), build)
+                elif re.search(r'bun run test|upload-artifact|attest-build-provenance', self.describe(step)):
+                    self.assertGreater(steps.index(step), build)
         # Bun the package manager runs on every leg; Bun's runtime skips Windows ARM64.
         setup = [s for s in node if 'setup-bun' in self.describe(s)]
         self.assertEqual(len(setup), 1)
-        self.assertNotIn("matrix.rid != 'win-arm64'", setup[0]['if'])
+        self.assertNotIn('if', setup[0])
         suite = [s for s in node if 'test:bun' in self.describe(s)]
         self.assertEqual(len(suite), 1)
         self.assertIn("matrix.rid != 'win-arm64'", suite[0]['if'])
         upload = next(s for s in node if s.get('uses', '').startswith('actions/upload-artifact@'))
         self.assertEqual(upload['with']['name'], 'node-${{ matrix.rid }}')
         self.assertEqual(upload['with']['path'], 'typescript/*.node')
+        self.assertEqual(upload['if'], "inputs.mode != 'pr'")
         attest = next(s for s in node if s.get('uses', '').startswith('actions/attest-build-provenance@'))
-        self.assertIn("inputs.mode != 'pr'", attest['if'])
+        self.assertIn(self.PURPOSE, attest['if'])
+        self.assertIn('inputs.attest_native', attest['if'])
 
-    def test_every_r_step_carries_the_binding_guard_and_skips_win_arm64(self):
-        r = [s for s in self.steps('build-native')
-             if re.search(r'r-lib/actions|vendor\.sh|\bR\b', self.describe(s))]
+    def test_every_r_step_runs_behind_the_binding_guard_and_never_on_win_arm64(self):
+        import companion_map
+        job = self.r['jobs']['test']
+        self.assertEqual(job['if'], 'inputs.r')
+        self.assertEqual(list(self.r['jobs']), ['test'])
+        for mode in ('pr', 'release'):
+            self.assertNotIn('win-arm64', [row['rid'] for row in companion_map.matrix_rows(job, mode)])
+        r = [s for s in job['steps'] if re.search(r'r-lib/actions|vendor\.sh|\bR\b', self.describe(s))]
         self.assertGreaterEqual(len(r), 4)
-        for step in r:
-            with self.subTest(step=step.get('name') or step.get('uses')):
-                self.assertIn(self.BASE, step['if'])
-                self.assertIn('inputs.r', step['if'])
-                self.assertIn("matrix.rid != 'win-arm64'", step['if'])
         check = [s for s in r if s.get('uses', '').startswith('r-lib/actions/check-r-package@')]
         self.assertEqual(len(check), 2)
         for step in check:
             self.assertEqual(step['with']['working-directory'], 'r')
             self.assertEqual(step['with']['args'], 'c("--no-manual", "--as-cran")')
             self.assertEqual(step['with']['error-on'], '"note"')
-        floor = [s for s in r if 'r_floor_version' in s['if']]
+        floor = [s for s in r if 'r_floor_version' in str(s.get('if', ''))]
         self.assertGreaterEqual(len(floor), 2)
         for step in floor:
             self.assertIn("matrix.rid == 'linux-x64'", step['if'])
             self.assertIn('inputs.r_floor_version != inputs.r_version', step['if'])
-        self.assertIn('bash r/tools/vendor.sh\n', self.text)
-        self.assertIn('R on Windows ARM64 is experimental', self.text)
+        self.assertIn('bash r/tools/vendor.sh\n', self.r_text)
+        self.assertIn('R on Windows ARM64 is experimental', self.r_text)
 
     def test_the_wrapper_guard_follows_every_napi_build(self):
         builds = 0
@@ -1080,7 +1108,7 @@ class BuildNativeContracts(unittest.TestCase):
             self.assertIn('--js binding.js --dts binding.d.ts', napi)
 
     def test_osx_x64_cross_builds_the_addon_and_tests_it_under_rosetta(self):
-        steps = self.steps('build-native-osx-x64')
+        steps = self.steps('test-osx-x64')
         text = '\n'.join(self.describe(s) for s in steps)
         self.assertIn('bunx --bun napi build --release --platform --target x86_64-apple-darwin '
                       '--js binding.js --dts binding.d.ts', text)
@@ -1090,22 +1118,20 @@ class BuildNativeContracts(unittest.TestCase):
         self.assertEqual(len(x64), 1)
         names = [s.get('with', {}).get('name') for s in steps]
         self.assertIn('node-osx-x64', names)
-        for step in steps:
-            if re.search(r'setup-node|typescript|node-osx-x64', self.describe(step) + str(step.get('with', ''))):
-                self.assertIn('inputs.node', step.get('if', ''), step)
+        self.assertIn('inputs.node', self.jobs['test-osx-x64']['if'])
 
     def test_musl_job_runs_the_node_suite_and_its_floors(self):
-        steps = self.steps('build-native-musl')
+        steps = self.steps('test-musl')
         suite = [s for s in steps if s.get('with', {}).get('binding') == 'node']
         self.assertEqual(len(suite), 1)
         self.assertEqual(suite[0]['with']['image'], 'node:${{ inputs.node_version }}-alpine')
-        self.assertIn('inputs.node', suite[0]['if'])
+        self.assertIn('inputs.node', self.jobs['test-musl']['if'])
         upload = next(s for s in steps if s.get('with', {}).get('name') == 'node-${{ matrix.rid }}')
         self.assertEqual(upload['with']['path'], 'out-musl/*.node')
-        self.assertIn('inputs.node', upload['if'])
         floors = next(s for s in steps if 'NODE_FLOOR_VERSIONS' in s.get('env', {}))
-        self.assertIn('inputs.node', floors['if'])
+        self.assertEqual(floors['if'], "inputs.node_floor_versions != ''")
         self.assertIn('suite-musl.sh', floors['run'])
+        self.assertLess(steps.index(suite[0]), steps.index(upload))
         self.assertLess(steps.index(upload), steps.index(floors))
 
     def test_suite_musl_has_a_node_arm_that_guards_the_wrappers(self):
@@ -1137,46 +1163,54 @@ class BuildNativeContracts(unittest.TestCase):
 
     def test_build_musl_needed_gate_counts_as_well_as_names(self):
         self.assertNeededGateIsExact(
-            (WORKFLOWS.parent / 'actions' / 'musl-native' / 'build-musl.sh').read_text())
+            workflow_steps.text(WORKFLOWS.parent / 'actions' / 'musl-native' / 'build-musl.sh'))
 
     def test_linux_gnu_addon_glibc_floor_is_printed_and_never_fails(self):
-        step = next(s for s in self.steps('build-native')
+        steps = self.steps('test')
+        step = next(s for s in steps
                     if 'GLIBC_' in str(s.get('run', '')) and '.node' in str(s.get('run', '')))
         self.assertIn("runner.os == 'Linux'", step['if'])
-        self.assertIn('steps.node_addon.conclusion == \'success\'', step['if'])
+        self.assertGreater(steps.index(step), next(i for i, s in enumerate(steps) if s.get('id') == 'node_addon'))
         self.assertIn('::group::', step['run'])
         self.assertNotIn('exit 1', step['run'])
         self.assertIs(step.get('continue-on-error'), True)
 
 
-class CheckCoreLintContracts(unittest.TestCase):
-    def test_every_new_run_step_names_its_shell(self):
-        import yaml_lite
-        core = yaml_lite.load((WORKFLOWS / 'hyper-check-core.yml').read_text())
-        native = yaml_lite.load((WORKFLOWS / 'hyper-build-native.yml').read_text())
-        steps = core['jobs']['lint-node']['steps'] + core['jobs']['lint-r']['steps'] + [
-            s for s in native['jobs']['build-native-osx-x64']['steps']
-            if 'inputs.node' in str(s.get('if', ''))]
-        runs = [s for s in steps if 'run' in s]
+class BindingLintContracts(unittest.TestCase):
+    NODE_LINT = ('Install the dev dependencies', 'bun run lint', 'cargo fmt --check', 'cargo clippy')
+    R_LINT = ('Install the package for lintr', 'lintr', 'cargo fmt --check', 'clang-format --dry-run')
+
+    @staticmethod
+    def named(workflow, job, names):
+        return [step_named(workflow, name, job) for name in names]
+
+    def test_every_run_step_names_its_shell(self):
+        # Each names its shell, or takes the one its job's `defaults.run.shell` names: the
+        # runner's default differs by OS.
+        typescript = load_workflow('hyper-test-typescript.yml')[1]['jobs']
+        r = load_workflow('hyper-test-r.yml')[1]['jobs']
+        steps = ([(typescript['test'], s) for s in self.named('hyper-test-typescript.yml', 'test', self.NODE_LINT)]
+                 + [(r['test'], s) for s in self.named('hyper-test-r.yml', 'test', self.R_LINT)]
+                 + [(typescript['test-osx-x64'], s) for s in typescript['test-osx-x64']['steps']])
+        runs = [(job, s) for job, s in steps if 'run' in s]
         self.assertGreaterEqual(len(runs), 8)
-        for step in runs:
+        for job, step in runs:
             with self.subTest(run=step['run'][:40]):
-                self.assertIn('shell', step)
+                self.assertTrue(shell_of(job, step))
 
     def test_node_and_r_lints_are_off_by_default_and_guarded(self):
-        import yaml_lite
-        workflow = yaml_lite.load((WORKFLOWS / 'hyper-check-core.yml').read_text())
-        inputs = workflow['on']['workflow_call']['inputs']
-        for name, job in (('lint_node', 'lint-node'), ('lint_r', 'lint-r')):
-            with self.subTest(input=name):
-                self.assertIs(inputs[name]['default'], False)
-                self.assertEqual(inputs[name]['type'], 'boolean')
-                self.assertEqual(workflow['jobs'][job]['if'], f'inputs.{name}')
-        node = ' '.join(str(s) for s in workflow['jobs']['lint-node']['steps'])
+        for name, names in (('hyper-test-typescript.yml', self.NODE_LINT), ('hyper-test-r.yml', self.R_LINT)):
+            with self.subTest(workflow=name):
+                lint = load_workflow(name)[1]['on']['workflow_call']['inputs']['lint']
+                self.assertIs(lint['default'], False)
+                self.assertEqual(lint['type'], 'boolean')
+                for step in self.named(name, 'test', names):
+                    self.assertTrue(step['if'].startswith("inputs.lint && matrix.rid == 'linux-x64'"), step['name'])
+        node = ' '.join(str(s) for s in self.named('hyper-test-typescript.yml', 'test', self.NODE_LINT))
         for value in ('bun install --frozen-lockfile', 'bun run lint', 'cargo fmt --check',
                       'cargo clippy --release -- -D warnings'):
             self.assertIn(value, node)
-        r_steps = workflow['jobs']['lint-r']['steps']
+        r_steps = load_workflow('hyper-test-r.yml')[1]['jobs']['test']['steps']
         r = ' '.join(str(s) for s in r_steps)
         for value in ('r-lib/actions/setup-r@', 'lintr::lint_package("r")',
                       'lintr::lint_dir("r/bench")', 'lintr::lint_dir("r/tools")',
@@ -1190,27 +1224,28 @@ class CheckCoreLintContracts(unittest.TestCase):
         install = next(i for i, run in enumerate(runs) if 'R CMD INSTALL --library=' in run)
         lint = next(i for i, run in enumerate(runs) if 'lintr::lint_package' in run)
         self.assertLess(install, lint)
-        self.assertIn('vendor.sh --stage', runs[install])
         self.assertEqual(r_steps[lint]['env']['R_LIBS'], '${{ runner.temp }}/rlib')
 
     def test_big_endian_leg_is_off_by_default_and_guards_itself(self):
-        import yaml_lite
-        workflow = yaml_lite.load((WORKFLOWS / 'hyper-check-core.yml').read_text())
+        _, workflow = load_workflow('hyper-core-checks.yml')
         inputs = workflow['on']['workflow_call']['inputs']
         self.assertEqual(inputs['big_endian']['default'], '')
         self.assertEqual(inputs['big_endian']['type'], 'string')
-        jobs = workflow['jobs']
-        job = jobs['test-big-endian']
-        self.assertEqual(job['if'], "inputs.big_endian != ''")
-        self.assertEqual(list(jobs)[-1], 'test-big-endian')
-        steps = job['steps']
+        all_steps = workflow['jobs']['checks']['steps']
+        steps = [s for s in all_steps if 'inputs.big_endian' in str(s.get('if', ''))]
+        self.assertEqual([s['name'] for s in steps],
+                         ['Only a gnu Linux target', 'Install qemu-user and the cross toolchain',
+                          'cargo test on the big-endian target',
+                          'Negative control, a corrupted corpus vector must fail conformance'])
+        for step in steps:
+            self.assertEqual(step['if'], "inputs.big_endian != '' && matrix.arch == 'x64'", step['name'])
         blob = ' '.join(str(s) for s in steps)
-        for value in ('--locked', 'grep -qx', 'sql_order', 'FAILED', 'qemu-user', 'libc6-dev-', '-cross', '-L /usr/',
-                      'cargo test --locked --release --target', 'sql_order.json'):
+        for value in ('--locked', 'grep -qx', 'FAILED', 'qemu-user', 'libc6-dev-', '-cross', '-L /usr/',
+                      'cargo test --locked --release --target'):
             self.assertIn(value, blob)
         for step in (s for s in steps if 'run' in s):
             with self.subTest(run=step['run'][:40]):
-                self.assertIn('shell', step)
+                self.assertEqual(shell_of(workflow['jobs']['checks'], step), 'bash')
         guard = next(s['run'] for s in steps if 'arch=' in s.get('run', ''))
         for target, code in (('s390x-unknown-linux-gnu', 0),
                              ('s390x-unknown-linux-musl', 1),
@@ -1230,8 +1265,8 @@ class SdistContracts(unittest.TestCase):
     @classmethod
     def setUpClass(cls):
         import yaml_lite
-        cls.text = (WORKFLOWS / 'hyper-build-wheels.yml').read_text()
-        cls.jobs = yaml_lite.load(cls.text)['jobs']
+        cls.text = workflow_steps.text(WORKFLOWS / 'hyper-build-wheels.yml')
+        cls.jobs = workflow_steps.workflow(WORKFLOWS / 'hyper-build-wheels.yml')['jobs']
 
     @staticmethod
     def blob(job):
@@ -1302,14 +1337,12 @@ class CsharpFrameworkContracts(unittest.TestCase):
 
     @classmethod
     def setUpClass(cls):
-        import yaml_lite
-        cls.text = (WORKFLOWS / 'hyper-build-native.yml').read_text()
-        cls.workflow = yaml_lite.load(cls.text)
+        cls.text, cls.workflow = load_workflow('hyper-test-csharp.yml')
         cls.inputs = cls.workflow['on']['workflow_call']['inputs']
-        cls.steps = cls.workflow['jobs']['build-native']['steps']
+        cls.steps = cls.workflow['jobs']['test']['steps']
         cls.musl_dir = WORKFLOWS.parent / 'actions' / 'musl-suite'
-        cls.suite = (cls.musl_dir / 'suite-musl.sh').read_text()
-        cls.action = (cls.musl_dir / 'action.yml').read_text()
+        cls.suite = workflow_steps.text(cls.musl_dir / 'suite-musl.sh')
+        cls.action = workflow_steps.text(cls.musl_dir / 'action.yml')
 
     def step(self, needle):
         found = [s for jb in self.workflow['jobs'].values() for s in jb.get('steps', [])
@@ -1325,8 +1358,9 @@ class CsharpFrameworkContracts(unittest.TestCase):
                 self.assertEqual(self.inputs[name]['default'], '')
                 self.assertEqual(self.inputs[name]['type'], 'string')
                 self.assertIn('description', self.inputs[name])
-        self.assertIn('NETSDK1129', self.inputs['csharp_aot_frameworks']['description'])
-        self.assertIn('every target framework', self.inputs['csharp_extra_runtime']['description'])
+        self.assertIn('one `-f` publish and one run each', self.inputs['csharp_aot_frameworks']['description'])
+        self.assertIn('the older target frameworks of a multi-targeted test project',
+                      self.inputs['csharp_extra_runtime']['description'])
 
     def test_setup_dotnet_adds_the_extra_runtime_only_when_asked(self):
         steps = [s for s in self.steps if 'actions/setup-dotnet' in str(s.get('uses', ''))]
@@ -1335,10 +1369,10 @@ class CsharpFrameworkContracts(unittest.TestCase):
         self.assertEqual(with_['global-json-file'], 'global.json')
         self.assertEqual(
             with_['dotnet-version'],
-            "${{ inputs.csharp_extra_runtime != '' && format('{0}.x', inputs.csharp_extra_runtime) || '' }}")
+            "${{ inputs.mode != 'pr' && inputs.csharp_extra_runtime != '' && format('{0}.x', inputs.csharp_extra_runtime) || '' }}")
 
     def test_aot_steps_loop_over_frameworks(self):
-        publish = self.step('Native AOT publish')['run']
+        publish = self.step('Native AOT publish (zero trim warnings required)')['run']
         self.assertIn('${{ inputs.csharp_aot_frameworks }}', publish)
         self.assertIn('-f "$tfm"', publish)
         self.assertIn('aot-out/$tfm', publish)
@@ -1353,7 +1387,7 @@ class CsharpFrameworkContracts(unittest.TestCase):
 
     def test_csharp_test_step_uses_an_absolute_project_path(self):
         step = self.step('Test C# bindings')
-        self.assertEqual(step['shell'], 'bash')
+        self.assertEqual(shell_of(self.workflow['jobs']['test'], step), 'bash')
         self.assertEqual(step['env']['CSHARP_TEST_PROJECT'], '${{ inputs.csharp_test_project }}')
         self.assertIn('--project "$GITHUB_WORKSPACE/$CSHARP_TEST_PROJECT"', step['run'])
         self.assertNotIn('inputs.', step['run'])
@@ -1376,19 +1410,16 @@ class CsharpFrameworkContracts(unittest.TestCase):
 
 
 class JniContracts(unittest.TestCase):
-    """java_jni: off by default, ahead of TypeScript in every job, and the FFM Java steps
-    step aside for it."""
-    ATTEST = ("inputs.attest_native && inputs.mode != 'pr'", 'github.event.pull_request.head.repo.full_name == github.repository')
+    """java_jni: off by default, ahead of the FFM steps in every job of hyper-test-java.yml, and
+    the FFM Java steps step aside for it."""
+    PURPOSE = "github.event.inputs.purpose == 'release'"
 
     @classmethod
     def setUpClass(cls):
-        import yaml_lite
-        cls.workflow = yaml_lite.load((WORKFLOWS / 'hyper-build-native.yml').read_text())
+        cls.text, cls.workflow = load_workflow('hyper-test-java.yml')
         cls.inputs = cls.workflow['on']['workflow_call']['inputs']
         cls.jobs = cls.workflow['jobs']
-        cls.core = yaml_lite.load((WORKFLOWS / 'hyper-check-core.yml').read_text())
-        cls.maven = [yaml_lite.load((WORKFLOWS / n).read_text())
-                     for n in ('hyper-pack-maven.yml', 'hyper-publish-maven.yml')]
+        cls.maven = [load_workflow(n)[1] for n in ('hyper-pack-maven.yml', 'hyper-publish-maven.yml')]
 
     def steps(self, job):
         return self.jobs[job]['steps']
@@ -1397,11 +1428,15 @@ class JniContracts(unittest.TestCase):
     def index(steps, predicate):
         return next(i for i, s in enumerate(steps) if predicate(s))
 
+    @staticmethod
+    def ffm(step):
+        return '!inputs.java_jni' in str(step.get('if', ''))
+
     def test_jni_inputs_default_off(self):
-        for spec, name, default, kind in ((self.inputs, 'java_jni', False, 'boolean'),
-                                          (self.inputs, 'jdk_floor_version', '', 'string'),
-                                          (self.core['on']['workflow_call']['inputs'], 'lint_java_jni', False, 'boolean')):
+        for name, default, kind in (('java_jni', False, 'boolean'), ('jdk_floor_version', '', 'string'),
+                                    ('lint', False, 'boolean')):
             with self.subTest(input=name):
+                spec = self.inputs
                 self.assertIn(name, spec)
                 self.assertIs(spec[name]['required'], False)
                 self.assertEqual(spec[name]['default'], default)
@@ -1410,79 +1445,90 @@ class JniContracts(unittest.TestCase):
         for workflow in self.maven:
             self.assertIs(workflow['on']['workflow_call']['inputs']['java_jni']['default'], False)
 
-    def test_jni_steps_lead_typescript_in_every_job(self):
+    def test_jni_steps_lead_the_ffm_steps_in_every_job(self):
         def jni(s):
-            return 'inputs.java_jni' in str(s.get('if', ''))
-        def node(s):
-            return s.get('uses', '').startswith('actions/setup-node@')
-        steps = self.steps('build-native')
-        first = self.index(steps, jni)
-        self.assertGreater(first, self.index(steps, lambda s: s.get('name') == "Build this leg's static libraries"))
-        self.assertLess(first, self.index(steps, node))
-        steps = self.steps('build-native-osx-x64')
-        first = self.index(steps, jni)
-        self.assertGreater(first, self.index(steps, lambda s: s.get('name') == 'Attest native build provenance'))
-        self.assertLess(first, self.index(steps, node))
-        steps = self.steps('build-native-musl')
+            return 'inputs.java_jni' in str(s.get('if', '')).replace('!inputs.java_jni', '')
+        for job in ('test', 'test-musl'):
+            with self.subTest(job=job):
+                steps = self.steps(job)
+                last_jni = max(i for i, s in enumerate(steps) if jni(s))
+                self.assertLess(last_jni, self.index(steps, self.ffm))
+        self.assertEqual(self.jobs['test-osx-x64']['if'], "inputs.java && inputs.java_jni && inputs.mode != 'pr'")
+        self.assertFalse([s for s in self.steps('test-osx-x64') if self.ffm(s)])
+        steps = self.steps('test-musl')
+        self.assertEqual(self.jobs['test-musl']['if'], "inputs.java && inputs.mode != 'pr'")
         suite = self.index(steps, lambda s: s.get('with', {}).get('binding') == 'java-jni')
-        self.assertLess(suite, self.index(steps, lambda s: str(s.get('name', '')).startswith('Node on Alpine')))
-        self.assertGreater(suite, self.index(steps, lambda s: s.get('name') == "Build this leg's static library"))
+        native = self.index(steps, lambda s: s.get('uses', '').endswith('actions/musl-native'))
+        self.assertGreater(suite, native)
         self.assertEqual(steps[suite]['with']['image'], 'eclipse-temurin:${{ inputs.jdk_version }}-jdk-alpine')
         self.assertEqual(steps[suite]['with']['jdk_floor_version'], '${{ inputs.jdk_floor_version }}')
-        self.assertIn('inputs.java && inputs.java_jni', steps[suite]['if'])
-        native = next(s for s in steps if s.get('uses', '').endswith('actions/musl-native'))
-        self.assertEqual(native['with']['jni'], '${{ inputs.java && inputs.java_jni }}')
+        self.assertEqual(steps[suite]['if'], 'inputs.java_jni')
+        self.assertEqual(steps[native]['if'], 'inputs.java_jni')
+        self.assertEqual(steps[native]['with']['jni'], 'true')
 
     def test_ffm_java_steps_step_aside_for_jni(self):
         old = []
-        for job in ('build-native', 'build-native-musl'):
+        for job in ('test', 'test-musl'):
             for s in self.steps(job):
                 name = str(s.get('name', ''))
-                if (s.get('uses', '').startswith('actions/setup-java@') or name.startswith('Place native lib for Java')
-                        or name.startswith('Test Java bindings') or name.startswith('Java on Alpine')) \
-                        and 'inputs.java_jni' not in str(s.get('if', '')).replace('!inputs.java_jni', ''):
+                if name.startswith(('Place native lib for Java', 'Test Java bindings', 'Java on Alpine')):
                     old.append(s)
-        self.assertEqual(len(old), 4, old)
+        self.assertEqual(len(old), 3, old)
         for s in old:
             with self.subTest(step=s.get('name') or s.get('uses')):
                 self.assertIn('!inputs.java_jni', s['if'])
                 self.assertNotIn('steps.jdk_floor', str(s))
+        # The floor JDK is the JNI suite's alone; the primary JDK serves both.
+        for job in ('test', 'test-musl'):
+            setups = [s for s in self.steps(job) if s.get('uses', '').startswith('actions/setup-java@')]
+            self.assertEqual([s.get('if') for s in setups if s.get('id') != 'jdk_floor'], [None], job)
+            for s in setups:
+                if s.get('id') == 'jdk_floor':
+                    self.assertEqual(s['if'], 'inputs.java_jni')
 
     def test_jni_attestations_follow_the_cores_condition(self):
+        core = step_named('hyper-core.yml', 'Attest native build provenance', 'core')['if']
+        self.assertEqual(core, f'inputs.attest_native && {self.PURPOSE}')
         found = 0
-        for job in ('build-native', 'build-native-osx-x64'):
+        for job in ('test', 'test-osx-x64'):
             for s in self.steps(job):
                 if s.get('uses', '').startswith('actions/attest-build-provenance@') and 'jni' in str(s.get('with', '')):
                     found += 1
-                    for part in self.ATTEST:
-                        self.assertIn(part, s['if'], s)
-                    self.assertIn('inputs.java_jni', s['if'])
+                    self.assertEqual(s['if'], f'inputs.java_jni && {core}', s)
         self.assertEqual(found, 2)
-        action = (WORKFLOWS.parent / 'actions' / 'musl-native' / 'action.yml').read_text()
+        action = workflow_steps.text(WORKFLOWS.parent / 'actions' / 'musl-native' / 'action.yml')
         import yaml_lite
-        steps = yaml_lite.load(action)['runs']['steps']
+        steps = workflow_steps.workflow(WORKFLOWS.parent / 'actions' / 'musl-native' / 'action.yml')['runs']['steps']
         attest = [s for s in steps if s.get('uses', '').startswith('actions/attest-build-provenance@') and 'jni' in str(s.get('with', ''))]
         self.assertEqual(len(attest), 1)
         self.assertIn("inputs.attest == 'true'", attest[0]['if'])
         self.assertIn("inputs.jni == 'true'", attest[0]['if'])
+        shim = next(s for s in self.steps('test-musl') if s.get('uses', '').endswith('actions/musl-native'))
+        self.assertEqual(shim['with']['attest'], "${{ inputs.attest_native && " + self.PURPOSE + " }}")
 
     def test_jni_build_steps_carry_the_gradle_floor_and_the_export_check(self):
-        text = '\n'.join(str(s) for s in self.steps('build-native'))
+        text = '\n'.join(str(s) for s in self.steps('test'))
         for value in ('cargo build --release --locked --lib', 'GLIBC_2.34', 'nm -D --defined-only', 'JNI_OnLoad',
-                      'core_exports()', './gradlew test testFloor checkSuiteParity javadoc --console=plain',
+                      'core_exports()', './gradlew $TASKS --console=plain',
                       '-Dorg.gradle.java.installations.auto-detect=false', 'jni-${{ matrix.rid }}'):
             self.assertIn(value, text)
-        osx = '\n'.join(str(s) for s in self.steps('build-native-osx-x64'))
+        # A pull request runs the corpus on the primary JDK; the floor, the parity and the javadoc
+        # are the board's and a release's.
+        suite = step_named('hyper-test-java.yml', 'Test Java (JNI) on the primary JDK and the floor', 'test')
+        self.assertEqual(suite['env']['TASKS'],
+                         "${{ inputs.mode == 'pr' && 'test' || 'test testFloor checkSuiteParity javadoc' }}")
+        self.assertEqual(suite['env']['JDK_FLOOR_PATH'], '${{ steps.jdk_floor.outputs.path }}')
+        osx = '\n'.join(str(s) for s in self.steps('test-osx-x64'))
         for value in ('--target x86_64-apple-darwin', 'lipo -archs', 'os.arch = x86_64', 'jni-osx-x64',
                       './gradlew test testFloor checkSuiteParity javadoc'):
             self.assertIn(value, osx)
 
-    def test_lint_java_jni_runs_the_std_tests_and_the_no_std_build(self):
-        job = self.core['jobs']['lint-java-jni']
-        self.assertEqual(job['if'], 'inputs.lint_java_jni')
-        self.assertEqual(job['runs-on'], 'ubuntu-26.04')
-        steps = job['steps']
-        runs = [s for s in steps if 'run' in s]
+    def test_the_jni_crate_runs_the_std_tests_and_the_no_std_build(self):
+        names = ('cargo fmt --check (java/jni)', 'cargo clippy (java/jni)', 'cargo test (java/jni)',
+                 'The release build links libc and nothing else',
+                 "JNI_OnLoad plus the core's exports, and nothing else",
+                 'No panic path survives in a release build of every native')
+        runs = [step_named('hyper-test-java.yml', name, 'test') for name in names]
         blob = '\n'.join(s['run'] for s in runs)
         for value in ('cargo fmt --check', 'cargo clippy --release --locked --all-targets -- -D warnings',
                       'cargo test --locked', 'cargo build --release --locked --lib', 'readelf -d', 'libc.so.6',
@@ -1491,10 +1537,13 @@ class JniContracts(unittest.TestCase):
             self.assertIn(value, blob)
         for s in runs:
             with self.subTest(run=s['run'][:40]):
-                self.assertEqual(s['shell'], 'bash')
+                self.assertEqual(shell_of(self.jobs['test'], s), 'bash')
                 self.assertEqual(s['working-directory'], 'java/jni')
-        toolchain = next(s for s in steps if s.get('uses', '').startswith('dtolnay/rust-toolchain@'))
-        self.assertEqual(toolchain['with']['components'], 'rustfmt, clippy')
+                self.assertIn("inputs.java_jni && matrix.rid == 'linux-x64'", s['if'])
+        self.assertEqual(self.jobs['test']['if'], 'inputs.java')
+        toolchain = next(s for s in self.steps('test') if s.get('uses', '').startswith('dtolnay/rust-toolchain@'))
+        self.assertEqual(toolchain['with']['components'],
+                         "${{ inputs.lint && matrix.rid == 'linux-x64' && 'rustfmt, clippy' || '' }}")
 
 
 class WasmToolchainContracts(unittest.TestCase):
@@ -1504,7 +1553,7 @@ class WasmToolchainContracts(unittest.TestCase):
     @classmethod
     def setUpClass(cls):
         import yaml_lite
-        cls.workflow = yaml_lite.load((WORKFLOWS / 'hyper-build-wasm.yml').read_text())
+        cls.workflow = workflow_steps.workflow(WORKFLOWS / 'hyper-build-wasm.yml')
 
     def steps(self, job):
         return {step.get('name'): step for step in self.workflow['jobs'][job]['steps']}
@@ -1561,7 +1610,7 @@ class WasmArchiveGateTests(unittest.TestCase):
 
     def test_archive_input_gates_the_archive_job(self):
         import yaml_lite
-        workflow = yaml_lite.load((WORKFLOWS / 'hyper-build-wasm.yml').read_text())
+        workflow = workflow_steps.workflow(WORKFLOWS / 'hyper-build-wasm.yml')
         archive = workflow['on']['workflow_call']['inputs']['archive']
         self.assertEqual(archive['type'], 'boolean')
         self.assertIs(archive['default'], True)

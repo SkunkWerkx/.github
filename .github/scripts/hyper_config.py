@@ -14,8 +14,8 @@ A pattern is a regex whose first group is an export name, or an object `{"block"
 "name": ...}` that first finds blocks with one regex and then names inside each block
 with another. Optional keys: `abi_probe` (a C program compiled against the bundle's header
 and linked with each payload; default `.github/scripts/abi_probe.c`), `cdylib_smoke` (a
-Python script given a shared library and `rust/Cargo.toml`: each RID's in hyper-check-core.yml's
-check-cdylib, the CI run's linux-x64 one in release_guard.py), `wheels` (count,
+Python script given a shared library and `rust/Cargo.toml`: each RID's in hyper-core.yml's
+export check, the CI run's linux-x64 one in release_guard.py), `wheels` (count,
 default 17), `sdist` (boolean, default false: also publish the Python source
 distribution), `swift_remote` (boolean, default false: the Swift core ships as two zips
 on the GitHub Release, named by URL and checksum in the root Package.swift, instead of being

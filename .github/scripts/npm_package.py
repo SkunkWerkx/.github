@@ -264,7 +264,7 @@ def pack(package_dir, artifacts_dir, out, cfg, work=None, allow_missing_natives=
          skip=()):
     """Every package but the platform packages of the rids in `skip`: the platform packages,
     the WASI package, then the root. A release skips none; a pr-mode CI run skips osx-x64, the
-    one native hyper-build-native does not build there (as c_package.py's pack does)."""
+    one native hyper-test-typescript.yml does not build there (as c_package.py's pack does)."""
     package_dir, artifacts_dir, out = Path(package_dir), Path(artifacts_dir), Path(out)
     wasi = getattr(cfg, 'node_wasi', '')
     unknown = sorted(set(skip) - set(cfg.node_platforms))
@@ -327,7 +327,7 @@ def main(argv=None, runner=default_runner, cfg=None):
                              help='developer machines only: skip platforms whose addon is absent')
             sub.add_argument('--skip', action='append', default=[], metavar='RID',
                              help='leave out this rid\'s platform package (pr-mode CI: osx-x64, which '
-                                  'hyper-build-native does not build there); the root still pins it')
+                                  'hyper-test-typescript.yml does not build there); the root still pins it')
         else:
             sub.add_argument('--artifact', type=Path, required=True, help='the WASI build output directory')
     args = parser.parse_args(argv)

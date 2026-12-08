@@ -2,9 +2,9 @@ name: HyperForge — build the Rust core as a wasm32-unknown-emscripten static l
 
 # Built once here, shared by whichever bindings want it (today: C#/NuGet's browser-wasm
 # runtime asset) — the exact same "don't make every consumer redo the same Rust build"
-# reasoning as hyper-build-native.yml's per-RID cdylibs. Deliberately its own job, not a 7th
-# leg of hyper-build-native.yml's matrix: that matrix's whole shape is "build a cdylib, then
-# run every binding's real test suite against it" — a wasm32 staticlib isn't a cdylib, isn't
+# reasoning as hyper-core.yml's per-RID cdylibs. Deliberately its own job, not one more leg
+# of hyper-core.yml's matrix: that matrix's whole shape is "build a cdylib, then let every
+# binding's real test suite load it" — a wasm32 staticlib isn't a cdylib, isn't
 # dlopen-able, and none of those test steps apply to it. Also deliberately not inlined into
 # any .NET-facing workflow — the Rust/Emscripten toolchain commands live here, once, so a
 # NuGet-focused release.yml only ever sees a plain `uses:` call, not foreign cargo/emsdk
@@ -15,8 +15,8 @@ name: HyperForge — build the Rust core as a wasm32-unknown-emscripten static l
 # things in that one spelling:
 #
 #  * --crate-type staticlib, not cargo build: the crate type belongs to this one
-#    invocation, the same way the shared library's does (`cargo rustc --crate-type cdylib`
-#    in hyper-build-native.yml); Cargo.toml's [lib] section declares only the rlib. A cdylib
+#    invocation, the same way the shared library's does (`cargo rustc --crate-type cdylib`,
+#    the `cargo cdylib` alias hyper-core.yml runs); Cargo.toml's [lib] section declares only the rlib. A cdylib
 #    for this target would be an already-linked complete .wasm module, where a consumer
 #    like .NET's wants an archive to link into its own. Verified end-to-end in
 #    wasm-spike.yml before this got promoted out of "spike."
@@ -40,7 +40,7 @@ on:
     inputs:
       mode:
         description: >
-          `release` (the default) or `pr`, as in hyper-build-native.yml. `pr` runs every
+          `release` (the default) or `pr`, as in hyper-core.yml. `pr` runs every
           build and browser smoke test except ruby.wasm's, whose per-minor interpreter builds
           are the longest job here and only a release packs their archives.
         required: false
@@ -395,7 +395,7 @@ jobs:
 
       # The archive hyper-pack-nuget.yml packs into runtimes/browser-wasm/, attested like every
       # other native the package carries; that job verifies it before packing. Skipped where
-      # the other natives' attestations are (hyper-build-native.yml): pr mode, which no release
+      # the other natives' attestations are (hyper-core.yml): pr mode, which no release
       # packs from, and a fork's pull request, whose token cannot sign.
       - name: Attest the static library
         if: >-
@@ -532,7 +532,7 @@ jobs:
   #
   # TinyGo is the newest 0.x release tarball, checked against the digest GitHub records for
   # it: one download, no container, and its wasm_exec.js is the one that matches the
-  # compiler. wasmtime is the release hyper-check-core.yml's test-wasi pins and checksums;
+  # compiler. wasmtime is the release hyper-core-checks.yml pins and checksums;
   # bump the two together.
   test-go-wasm:
     if: inputs.go_wasm_suite || inputs.go_tinygo_smoke != ''
@@ -594,7 +594,7 @@ jobs:
 
       # The release tarball, checked against the SHA-256 GitHub publishes for it. Refreshed
       # by hand (Dependabot does not see it): bump the version and the checksum together,
-      # and the copy in hyper-check-core.yml with them.
+      # and the copy in hyper-core-checks.yml with them.
       - name: Install wasmtime 50.0.0
         env:
           WASMTIME_VERSION: "50.0.0"

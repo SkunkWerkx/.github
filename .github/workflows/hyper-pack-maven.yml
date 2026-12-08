@@ -6,7 +6,7 @@ on:
   workflow_call:
     inputs:
       crate:
-        description: "Lowercase core name (lib{crate}.so / {crate}.dll — matches hyper-build-native.yml's own artifact naming)"
+        description: "Lowercase core name (lib{crate}.so / {crate}.dll — matches hyper-core.yml's own artifact naming)"
         required: true
         type: string
       java_project_dir:
@@ -19,17 +19,17 @@ on:
         required: true
         type: string
       jdk_version:
-        description: "Temurin major version — matches hyper-build-native.yml's own pin, the Java bindings' floor"
+        description: "Temurin major version — matches hyper-test-java.yml's own pin, the Java bindings' floor"
         required: false
         type: string
         default: "25"
       musl:
-        description: "Also pack the linux-musl-x64 and linux-musl-arm64 libraries (hyper-build-native.yml's `musl` input, which must have been on for the source run)"
+        description: "Also pack the linux-musl-x64 and linux-musl-arm64 libraries (hyper-core.yml's `musl` input, which must have been on for the source run)"
         required: false
         type: boolean
         default: true
       java_jni:
-        description: "The Java package carries the JNI base: also stage each RID's jni-{rid} library (hyper-build-native.yml's `java_jni` input, which must have been on for the source run) and require both libraries and a Multi-Release manifest in the built jar"
+        description: "The Java package carries the JNI base: also stage each RID's jni-{rid} library (hyper-test-java.yml's `java_jni` input, which must have been on for the source run) and require both libraries and a Multi-Release manifest in the built jar"
         required: false
         type: boolean
         default: false

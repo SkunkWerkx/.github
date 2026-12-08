@@ -9,6 +9,7 @@ import unittest
 
 import companion_map
 import yaml_lite
+import workflow_steps
 
 WORKFLOWS = Path(__file__).resolve().parents[1] / 'workflows'
 LABELS = {'ubuntu-26.04', 'ubuntu-26.04-arm', 'xcode-27', 'windows-2025-vs2026', 'windows-11-vs2026-arm'}
@@ -19,8 +20,8 @@ class CoreWorkflowTests(unittest.TestCase):
     PATH = WORKFLOWS / 'hyper-core.yml'
 
     def setUp(self):
-        self.text = self.PATH.read_text()
-        self.workflow = yaml_lite.load(self.text)
+        self.text = workflow_steps.text(self.PATH)
+        self.workflow = workflow_steps.workflow(self.PATH)
         self.jobs = self.workflow['jobs']
 
     @staticmethod
@@ -52,7 +53,10 @@ class CoreWorkflowTests(unittest.TestCase):
 
     def test_uploads_only_native_rid(self):
         names = re.findall(r'upload-artifact@[0-9a-f]{40}[^\n]*\n(?:[^\n]*\n)*?\s+name: ([^\n]+)', self.text)
-        self.assertEqual(set(names), {'native-${{ matrix.rid }}', 'native-osx-x64'}, names)
+        # The desktop legs' upload is the suite action's, named by the rid the job passes it.
+        self.assertEqual(set(names), {'native-${{ inputs.rid }}', 'native-osx-x64'}, names)
+        uploads = [s['with']['name'] for s in self.jobs['core']['steps'] if 'upload-artifact@' in str(s.get('uses', ''))]
+        self.assertEqual(uploads, ['native-${{ matrix.rid }}'])
         self.assertIn('uses: ./.hyperforge/.github/actions/musl-native', self.text)
 
     def test_attestation_is_release_only(self):

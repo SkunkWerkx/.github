@@ -9,7 +9,7 @@ description: >
 
 inputs:
   crate:
-    description: "Lowercase core name (lib{crate}.so / {crate}.dll — matches hyper-build-native.yml's own artifact naming)"
+    description: "Lowercase core name (lib{crate}.so / {crate}.dll — matches hyper-core.yml's own artifact naming)"
     required: true
   java_project_dir:
     description: "Path to the Java project's own directory (the one with build.gradle.kts)"

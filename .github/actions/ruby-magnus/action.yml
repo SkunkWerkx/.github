@@ -2,7 +2,7 @@ name: Ruby — build, test, upload and attest a Magnus extension for one Ruby AB
 description: >
   One Ruby ABI, start to finish: install that Ruby, build the core crate's `ruby` feature
   against it, run the binding's suite through the result, upload the extension and attest it.
-  hyper-build-native.yml calls this once per ABI a fat platform gem ships — a Magnus
+  hyper-test-ruby.yml calls this once per ABI a fat platform gem ships — a Magnus
   extension is bound to one Ruby minor (no `abi3` equivalent), so two Rubies mean two
   compiled files, and this action is the unit that repeats.
 

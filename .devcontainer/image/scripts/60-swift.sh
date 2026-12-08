@@ -1,5 +1,5 @@
 # Swift (vscode): swiftly (detects debian13 by itself), newest release (floats), its static Linux SDK
-# (hyper-test-swift-static.yml), SwiftLint static binary at CI's pin.
+# (hyper-test-swift.yml's swift-static-suite steps), SwiftLint static binary at CI's pin.
 # Everything under /opt/swiftly, nothing in $HOME (a volume seeded only once):
 #   SWIFTLY_TOOLCHAINS_DIR=/opt/swiftly/toolchains  (default would be ~/.local/share/swiftly/toolchains)
 #   /opt/swiftly/current -> the installed toolchain; PATH ends with /opt/swiftly/current/usr/bin.

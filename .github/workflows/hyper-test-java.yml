@@ -6,8 +6,8 @@ name: HyperForge — test the Java binding
 # with its linters first when the caller says so. It never builds a second core: the bindings that
 # load the shared library download it, the ones that link the static archive download
 # `static-libs`, and the ones that compile their own extension from rust/ download nothing.
-# The steps are hyper-build-native.yml's, with that job's `!cancelled()` and shard guards
-# gone: here a red step is the binding's own, and the job stops on it.
+# No step carries a `!cancelled()` guard: a red step is the binding's own, and the job
+# stops on it.
 #
 # Java: the JNI base on the floor JDK plus the FFM tree (`java_jni`), the shim built beside
 # the core on every leg and shipped as `jni-<rid>`; or, without it, the FFM downcall path
@@ -109,213 +109,31 @@ jobs:
         with:
           name: native-${{ matrix.rid }}
           path: out
-      # hyper-build-native.yml built the core in place, so a csproj or Gradle build that
-      # stages from rust/target/release (the empty default of the *_dir input above) found it
-      # there; this job only downloads it, so the download goes where that default looks.
+      # A csproj or Gradle build that stages from rust/target/release (the empty default of
+      # the *_dir input above) expects a core built in place; this job only downloads it, so
+      # the download goes where that default looks.
       - name: Stage the core where a dev-loop build looks
         run: |
           mkdir -p rust/target/release
           cp "out/${{ matrix.lib_name }}" rust/target/release/
-      - uses: dtolnay/rust-toolchain@b725eda525362e7cf34af9a7243cac1e3f01a7ec # stable
+      # The leg's steps live in one action, which hyper-board.yml's legs run too (suite-java): the
+      # toolchain, the companion fetch, the lint when asked, then the build and the suite.
+      - name: The Java binding's steps
+        uses: ./.hyperforge/.github/actions/suite-java
         with:
-          components: ${{ inputs.lint && matrix.rid == 'linux-x64' && 'rustfmt, clippy' || '' }}
-
-      # Java (JNI): the binding is a JNI base on the floor JDK plus an FFM tree, so the shim
-      # java/jni is built beside the core and the suite runs on the primary JDK and, again, on
-      # the floor (`testFloor`). The floor JDK is Temurin on every leg, win-arm64 included (21
-      # ships it), and Gradle is told to use exactly that install, never to go looking for
-      # another. Both before the fetch: its Java wiring runs the pin's own Gradle.
-      - uses: actions/setup-java@d1374f8ac74474200d16ef8ecee22c7ae7a51880 # v6.3.0
-        id: jdk_floor
-        if: inputs.java_jni
-        with:
-          distribution: temurin
-          java-version: ${{ inputs.jdk_floor_version }}
-
-      - uses: actions/setup-java@d1374f8ac74474200d16ef8ecee22c7ae7a51880 # v6.3.0
-        with:
-          distribution: ${{ matrix.jdk_distribution }}
-          java-version: ${{ inputs.jdk_version }}
-
-      # The pinned companion (companion-pins): nothing without a `companions` block in hyper.json,
-      # the release guard alone in a release dispatch, and otherwise the Cargo patch, proven, before
-      # the JNI library builds, and the pin published (with this leg's natives) into the job-local
-      # Maven repository the init script it writes serves; the suite's own Gradle proves it below.
-      - name: Fetch the companions
-        id: companions
-        uses: ./.hyperforge/.github/actions/fetch-companions
-        with:
+          attest_native: ${{ inputs.attest_native }}
+          crate: ${{ inputs.crate }}
+          java_jni: ${{ inputs.java_jni }}
+          java_resources_dir: ${{ inputs.java_resources_dir }}
+          jdk_distribution: ${{ matrix.jdk_distribution }}
+          jdk_floor_version: ${{ inputs.jdk_floor_version }}
+          jdk_version: ${{ inputs.jdk_version }}
+          jni_lib_name: ${{ matrix.jni_lib_name }}
           leg: hyper-test-java.yml:test:${{ matrix.rid }}
-
-      - name: spotlessCheck
-        if: inputs.lint && matrix.rid == 'linux-x64'
-        working-directory: java
-        run: ./gradlew --no-daemon spotlessCheck
-
-      - name: cargo fmt --check (java/jni)
-        if: inputs.lint && inputs.java_jni && matrix.rid == 'linux-x64'
-        working-directory: java/jni
-        run: cargo fmt --check
-
-      - name: cargo clippy (java/jni)
-        if: inputs.lint && inputs.java_jni && matrix.rid == 'linux-x64'
-        working-directory: java/jni
-        run: cargo clippy --release --locked --all-targets -- -D warnings
-
-      # Not lints: the JNI crate's tests, its link, its exports and its no-panic proof, on every run.
-      - name: cargo test (java/jni)
-        if: inputs.java_jni && matrix.rid == 'linux-x64'
-        working-directory: java/jni
-        run: cargo test --locked
-
-      - name: The release build links libc and nothing else
-        if: inputs.java_jni && matrix.rid == 'linux-x64'
-        working-directory: java/jni
-        run: |
-          set -euo pipefail
-          cargo build --release --locked --lib
-          lib=$(ls target/release/lib*_jni.so)
-          needed=$(readelf -d "$lib" | sed -n 's/.*(NEEDED).*\[\(.*\)\]/\1/p' | sort | tr '\n' ' ')
-          echo "NEEDED: $needed"
-          [ "$needed" = "libc.so.6 " ] || { echo "::error::$lib must depend on libc.so.6 and nothing else, found: $needed"; exit 1; }
-
-      - name: JNI_OnLoad plus the core's exports, and nothing else
-        if: inputs.java_jni && matrix.rid == 'linux-x64'
-        working-directory: java/jni
-        env:
-          FETCH_PYTHON: ${{ steps.companions.outputs.python }}
-        run: |
-          set -euo pipefail
-          lib=$(ls target/release/lib*_jni.so)
-          nm -D --defined-only "$lib" | awk '$2 == "T" {print $3}' > "$RUNNER_TEMP/exports.txt"
-          "$FETCH_PYTHON" - "$RUNNER_TEMP/exports.txt" <<'PY'
-          import sys
-          sys.path.insert(0, '../../.hyperforge/.github/scripts')
-          import hyper_config
-          want = {'JNI_OnLoad'} | hyper_config.load('../..').core_exports()
-          have = set(open(sys.argv[1]).read().split())
-          if have != want:
-              sys.exit(f'::error::exports differ from JNI_OnLoad plus the core C ABI: missing {sorted(want - have)}, extra {sorted(have - want)}')
-          print(f'{len(have)} exports, all expected')
-          PY
-
-      - name: No panic path survives in a release build of every native
-        if: inputs.java_jni && matrix.rid == 'linux-x64'
-        working-directory: java/jni
-        run: CARGO_PROFILE_RELEASE_PANIC=unwind cargo build --release --locked --example no_panic --features no-panic
-
-      - name: Build the JNI library
-        if: inputs.java_jni
-        working-directory: java/jni
-        env:
-          CRATE: ${{ inputs.crate }}
-          JNI_LIB: ${{ matrix.jni_lib_name }}
-        run: |
-          set -euo pipefail
-          cargo build --release --locked --lib
-          lib="target/release/$JNI_LIB"
-          [ -f "$lib" ] || { echo "::error::no $lib was produced"; exit 1; }
-          # The core's glibc floor is the shim's: it links the same libc and nothing else.
-          if [ "$RUNNER_OS" = Linux ]; then
-            newest=$(objdump -T "$lib" | grep -o 'GLIBC_[0-9.]*' | sort -uV | tail -1)
-            echo "newest glibc symbol version referenced: $newest"
-            if [ "$(printf '%s\n' GLIBC_2.34 "$newest" | sort -V | tail -1)" != GLIBC_2.34 ]; then
-              echo "::error::$JNI_LIB references $newest; the documented floor is glibc 2.34"
-              objdump -T "$lib" | grep -F "$newest"
-              exit 1
-            fi
-            # JNI_OnLoad plus the core's C exports, and nothing else.
-            nm -D --defined-only "$lib" | awk '$2 == "T" {print $3}' | python3 -c '
-          import sys
-          sys.path.insert(0, "../../.hyperforge/.github/scripts")
-          import hyper_config
-          want = {"JNI_OnLoad"} | hyper_config.load("../..").core_exports()
-          have = set(sys.stdin.read().split())
-          if have != want:
-              sys.exit(f"::error::exports differ from JNI_OnLoad plus the core C ABI: missing {sorted(want - have)}, extra {sorted(have - want)}")
-          print(f"{len(have)} exports, all expected")
-          '
-          fi
-
-      - name: Place both libraries for the Java suites
-        if: inputs.java_jni
-        env:
-          RESOURCES_DIR: ${{ inputs.java_resources_dir }}
-          JNI_LIB: ${{ matrix.jni_lib_name }}
-        run: |
-          set -euo pipefail
-          : "${RESOURCES_DIR:?java_jni needs java_resources_dir}"
-          dest="$RESOURCES_DIR/${{ matrix.rid }}"
-          mkdir -p "$dest"
-          cp "out/${{ matrix.lib_name }}" "$dest/"
-          cp "java/jni/target/release/$JNI_LIB" "$dest/"
-
-      # The pinned companion, in the suite's own Gradle build: every copy the suites load (each
-      # project's runtimeClasspath and testRuntimeClasspath, each Test and JavaExec task's
-      # classpath) is the job-local repository's jar, byte for byte (companionOrigin, which every
-      # Test and JavaExec task depends on as well).
-      - name: The suite takes the pinned companion
-        if: inputs.java_jni && steps.companions.outputs.active == 'true'
-        env:
-          FETCH_PYTHON: ${{ steps.companions.outputs.python }}
-        run: '"$FETCH_PYTHON" .hyperforge/.github/scripts/companion_origin.py java --root . --dir java --installed'
-
-      # `javadoc` rides along: a caller's build.gradle.kts sets `javadoc -Xwerror`, the
-      # binding's doc gate, and HyperUuid v0.2.0 is what it costs to run that only at
-      # publish time (sixteen missing @param tags through every PR, then a half-released
-      # version). The floor JDK is the install Gradle is told to use for testFloor;
-      # auto-detect is off so a runner's other JDKs can never stand in for it.
-      - name: Test Java (JNI) on the primary JDK and the floor
-        if: inputs.java_jni
-        working-directory: java
-        env:
-          JDK_FLOOR_PATH: ${{ steps.jdk_floor.outputs.path }}
-          # A pull request runs the corpus on the primary JDK; the floor suite, the suite parity and
-          # the javadoc wait for a release. It still installs the floor JDK: `test` depends on
-          # checkFloorApi, which runs on it.
-          TASKS: ${{ inputs.mode == 'pr' && 'test' || 'test testFloor checkSuiteParity javadoc' }}
-        run: |
-          chmod +x gradlew
-          # shellcheck disable=SC2086
-          ./gradlew $TASKS --console=plain -Dorg.gradle.java.installations.paths="$JDK_FLOOR_PATH" -Dorg.gradle.java.installations.auto-detect=false
-
-      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
-        if: inputs.java_jni
-        with:
-          name: jni-${{ matrix.rid }}
-          path: java/jni/target/release/${{ matrix.jni_lib_name }}
-          if-no-files-found: error
-
-      - name: Attest the JNI library's build provenance
-        if: >-
-          inputs.java_jni && inputs.attest_native && github.event.inputs.purpose == 'release'
-        uses: actions/attest-build-provenance@4d101475d8b20a2381f78447822ac1eab6504dd8 # v4.2.2
-        with:
-          subject-path: java/jni/target/release/${{ matrix.jni_lib_name }}
-
-      # Java without the JNI base: the FFM downcall path alone, per OS.
-      - name: Place native lib for Java in-repo testing
-        if: ${{ inputs.java_resources_dir != '' && !inputs.java_jni }}
-        run: |
-          mkdir -p "${{ inputs.java_resources_dir }}/${{ matrix.rid }}"
-          cp "out/${{ matrix.lib_name }}" "${{ inputs.java_resources_dir }}/${{ matrix.rid }}/"
-
-      # The pinned companion, in the suite's own Gradle build: every copy the suites load (each
-      # project's runtimeClasspath and testRuntimeClasspath, each Test and JavaExec task's
-      # classpath) is the job-local repository's jar, byte for byte (companionOrigin, which every
-      # Test and JavaExec task depends on as well).
-      - name: The suite takes the pinned companion
-        if: ${{ !inputs.java_jni && steps.companions.outputs.active == 'true' }}
-        env:
-          FETCH_PYTHON: ${{ steps.companions.outputs.python }}
-        run: '"$FETCH_PYTHON" .hyperforge/.github/scripts/companion_origin.py java --root . --dir java --installed'
-
-      - name: Test Java bindings against this platform's native lib
-        if: ${{ !inputs.java_jni }}
-        working-directory: java
-        run: |
-          chmod +x gradlew
-          ./gradlew test javadoc --console=plain
+          lib_name: ${{ matrix.lib_name }}
+          lint: ${{ inputs.lint }}
+          mode: ${{ inputs.mode }}
+          rid: ${{ matrix.rid }}
 
   test-musl:
     if: inputs.java && inputs.mode != 'pr'

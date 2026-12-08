@@ -21,13 +21,15 @@ REPO = 'SkunkWerkx/HyperUuid'
 CHANGELOG = '# Changelog\n\n## [Unreleased]\n\n## [0.9.0] - 2026-10-20\n\n### Changed\n\n- A thing.\n\n## [0.8.0] - 2026-09-01\n\n- Older.\n'
 
 
-def step(path, name):
-    """A workflow step's script, by its `- name:`, with no expressions substituted."""
-    tail = path.read_text().split(f'      - name: {name}\n')[1]
-    body = tail.split('        run: |\n')[1]
+def step(path, name, indent=6):
+    """A step's script, by its `- name:`, with no expressions substituted. A workflow's steps
+    sit six spaces in, a composite action's four."""
+    pad = ' ' * indent
+    tail = path.read_text().split(f'{pad}- name: {name}\n')[1]
+    body = tail.split(f'{pad}  run: |\n')[1]
     lines = []
     for line in body.splitlines():
-        if line and not line.startswith('          '):
+        if line and not line.startswith(f'{pad}    '):
             break
         lines.append(line)
     return textwrap.dedent('\n'.join(lines))
@@ -465,7 +467,7 @@ SWIFT_MANIFEST = 'let coreRelease = "0.8.0"\nlet coreChecksum = ""\nlet appleCor
 
 def staging_fixture(root, data):
     """A consumer checkout at A beside fake CI artifacts for every payload, a stub gh that
-    accepts provenance at `sha`, and the staging step's script with its environment."""
+    accepts provenance at `sha`, and stage-release's staging step with its environment."""
     write_config(root, data)
     cfg = guard.config(root)
     (root / 'rust/src').mkdir(parents=True)
@@ -522,8 +524,8 @@ EXPORT int uuid_new_v7(void) {return 0;}
         native.parent.mkdir(parents=True, exist_ok=True)
         shutil.copyfile(dll if name.endswith('.dll') else shared, native)
     sha = 'a' * 40
-    script = step(SCRIPTS.parent / 'workflows/hyper-stage-natives.yml',
-                  'Verify attestations, then stage into swift/')
+    script = step(SCRIPTS.parent / 'actions/stage-release/action.yml',
+                  "Verify the zips' provenance, then write Package.swift", indent=4)
     subprocess.run(['git', 'init', '-q', str(root)], check=True)
     for key, value in (('commit.gpgsign', 'false'), ('user.name', 'Test'), ('user.email', 'test@example.com')):
         subprocess.run(['git', '-C', str(root), 'config', key, value], check=True)
@@ -575,9 +577,11 @@ class StagingIntegrationTests(unittest.TestCase):
             # 14 static archives (the bundle's 11 and the XCFramework's three), and the
             # linux-x64 shared library the probe links.
             self.assertEqual(verify.call_count, 14 + 1)
-        result = subprocess.run(['bash', '-c', script], cwd=root, env=env, text=True,
-                                stdout=subprocess.PIPE, stderr=subprocess.PIPE)
-        self.assertEqual(result.returncode, 0, result.stderr)
+        # No step stages a committed tree (stage-release serves swift_remote consumers alone), so
+        # the payloads are put where they ship by hand: what the guard holds a tree to is the same.
+        for dest, src in paths.items():
+            (root / dest).parent.mkdir(parents=True, exist_ok=True)
+            shutil.copyfile(src, root / dest)
         guard.compare_payloads(root, paths)
         subprocess.run(['git', '-C', str(root), 'add', cfg.bundle, cfg.xcframework], check=True)
         guard.validate_staging_index(root, cfg, source_sha)
@@ -596,8 +600,6 @@ class StagingIntegrationTests(unittest.TestCase):
         subprocess.run(['git', '-C', str(root), 'add', 'rust/Cargo.toml'], check=True)
         with self.assertRaisesRegex(ValueError, 'unrelated A -> B change'):
             guard.validate_staging_index(root, cfg, source_sha)
-        # Eight shared libraries and the 14 archives, each verified and listed.
-        self.assertEqual(len((root / 'digests.txt').read_text().splitlines()), 8 + 14)
         missing = paths['swift/HyperUuidCore.artifactbundle/x86_64-unknown-linux-gnu/libhyperuuid.a']
         missing.unlink()
         with patch.object(guard, 'verify_attestation'), self.assertRaisesRegex(ValueError, 'missing artifact'):
@@ -620,8 +622,9 @@ class StagingIntegrationTests(unittest.TestCase):
         assets = guard.swift_assets_dir(root)
         self.assertEqual(named, {'version': '0.9.0', 'core': guard.swift_release.sha256(assets / cfg.swift_assets[0]),
                                  'apple': guard.swift_release.sha256(assets / cfg.swift_assets[1])})
-        # Eight libraries and the two zips, each verified and listed.
-        self.assertEqual(len((root / 'digests.txt').read_text().splitlines()), 8 + 2)
+        # The two zips, each verified and listed.
+        self.assertEqual([line.split('  ')[1] for line in (root / 'digests.txt').read_text().splitlines()],
+                         sorted(cfg.swift_assets))
         self.assertFalse((root / 'go').exists())
         subprocess.run(['git', '-C', str(root), 'add', 'Package.swift'], check=True)
         guard.validate_staging_index(root, cfg, source_sha)
@@ -631,11 +634,9 @@ class StagingIntegrationTests(unittest.TestCase):
 
 
 class StagingRequestTests(unittest.TestCase):
-    """ci.yml's request-staging job dispatches staging from inside the run it names, and a
-    human-dispatched run raises workflow_run too: staging waits for the run, then holds it to
-    the full check, and the second request for one A is a notice, not a second B."""
+    """A run named while it is still finishing is waited for, then held to the full check, and
+    an A that master already carries as B is recognised, so one A never makes a second B."""
     A, B = 'a' * 40, 'b' * 40
-    WORKFLOW = SCRIPTS.parent / 'workflows/hyper-stage-natives.yml'
 
     def run_record(self, status, conclusion=None, **changes):
         return {'id': 42, 'head_sha': self.A, 'head_branch': 'master', 'path': '.github/workflows/ci.yml',
@@ -695,48 +696,6 @@ class StagingRequestTests(unittest.TestCase):
             with self.subTest(name), patch.object(guard, 'api', return_value=head), \
                  self.assertRaisesRegex(ValueError, 'master advanced beyond preparation source'):
                 guard.staged_as(REPO, self.A)
-
-    def test_skip_step_skips_the_staging_job_with_a_notice(self):
-        script = step(self.WORKFLOW, 'Skip a preparation source master already carries as B')
-        script = script.replace('.hyperforge/.github/scripts/', f'{SCRIPTS}/')
-        trailers = f'stage\n\nRelease-Source-SHA: {self.A}\n'
-        with tempfile.TemporaryDirectory() as tmp:
-            root = Path(tmp)
-            gh = root / 'bin/gh'
-            gh.parent.mkdir()
-            gh.write_text('#!/bin/sh\ntest "$*" = "api repos/' + REPO + '/commits/master" && cat "$MASTER_JSON"\n')
-            gh.chmod(0o755)
-            for name, head, staged in (('at A', self.master(self.A, [], ''), ''),
-                                       ('staged', self.master(self.B, [self.A], trailers), self.B),
-                                       ('advanced', self.master(self.B, [self.A], 'docs'), None)):
-                with self.subTest(name):
-                    (root / 'master.json').write_text(json.dumps(head))
-                    (root / 'outputs').write_text('')
-                    env = {**os.environ, 'PATH': f'{gh.parent}:{os.environ["PATH"]}', 'SOURCE_SHA': self.A,
-                           'GITHUB_REPOSITORY': REPO, 'GITHUB_OUTPUT': str(root / 'outputs'),
-                           'MASTER_JSON': str(root / 'master.json')}
-                    result = subprocess.run(['bash', '-c', script], cwd=root, env=env, text=True, capture_output=True)
-                    if staged is None:
-                        self.assertNotEqual(result.returncode, 0)
-                        self.assertIn('master advanced beyond preparation source', result.stderr)
-                        continue
-                    self.assertEqual(result.returncode, 0, result.stderr)
-                    self.assertEqual((root / 'outputs').read_text(), f'staged={staged}\n')
-                    self.assertEqual('::notice::' in result.stdout, bool(staged))
-
-    def test_staging_job_is_gated_on_the_skip_and_waits_for_the_run(self):
-        text = self.WORKFLOW.read_text()
-        body = text.split('\njobs:\n')[1]
-        source, stage = body.split('\n  stage-native-binaries:\n')
-        self.assertIn('  source:\n', source)
-        self.assertIn('staged: ${{ steps.staged.outputs.staged }}', source)
-        self.assertNotIn(': write', source)
-        header_lines = stage.split('    steps:')[0]
-        self.assertIn('needs: source', header_lines)
-        self.assertIn("if: needs.source.outputs.staged == ''", header_lines)
-        find = stage.split('      - name: Resolve and validate the exact preparation run\n')[1].split('\n\n')[0]
-        self.assertRegex(find, r'RUN_WAIT_SECONDS: "[1-9][0-9]*"')
-        self.assertIn('release_guard.py" run', find)
 
 
 class DispatchTests(unittest.TestCase):

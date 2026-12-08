@@ -14,6 +14,7 @@ import sys
 import unittest
 from unittest import mock
 
+import workflow_steps
 import yaml_lite
 
 WORKFLOWS = Path(__file__).resolve().parents[1] / 'workflows'
@@ -37,10 +38,10 @@ def evaluate(expression, context):
 
 class CompanionWorkflowTests(unittest.TestCase):
     def setUp(self):
-        self.php_text = PHP.read_text()
-        self.pie_text = PIE.read_text()
-        self.php = yaml_lite.load(self.php_text)
-        self.pie = yaml_lite.load(self.pie_text)
+        self.php_text = workflow_steps.text(PHP)
+        self.pie_text = workflow_steps.text(PIE)
+        self.php = workflow_steps.workflow(PHP)
+        self.pie = workflow_steps.workflow(PIE)
 
     def php_step(self, name):
         return next(s for s in self.php['jobs']['build']['steps'] if s.get('name') == name)
@@ -113,7 +114,7 @@ class CompanionWorkflowTests(unittest.TestCase):
         self.assertLess(names.index('The companions this run builds'), names.index('The mode this run is in'))
         # hyper_mode.py is called nowhere else in the workflows but the companions job, which only
         # a consumer with a block calls.
-        callers = sorted(p.name for p in WORKFLOWS.glob('*.yml') if 'hyper_mode.py' in p.read_text().replace(
+        callers = sorted(p.name for p in WORKFLOWS.glob('*.yml') if 'hyper_mode.py' in workflow_steps.text(p).replace(
             '(hyper_mode.py, from the event', ''))
         self.assertEqual(callers, [PHP.name, COMPANIONS.name])
 
@@ -173,8 +174,8 @@ class CompanionsJobTests(unittest.TestCase):
     def setUp(self):
         import hyper_mode
         self.mode_release = hyper_mode.MODE_RELEASE
-        self.text = COMPANIONS.read_text()
-        self.workflow = yaml_lite.load(self.text)
+        self.text = workflow_steps.text(COMPANIONS)
+        self.workflow = workflow_steps.workflow(COMPANIONS)
         self.job = self.workflow['jobs']['companions']
         self.steps = self.job['steps']
 
@@ -223,7 +224,7 @@ class CompanionsJobTests(unittest.TestCase):
         files = forge_files()
         self.assertIn(COMPANIONS, files)
         self.assertTrue([f for f in files if f.parent != WORKFLOWS])
-        readers = [f.name for f in files if re.search(r'(?<!event\.)\binputs\.purpose\b', f.read_text())]
+        readers = [f.name for f in files if re.search(r'(?<!event\.)\binputs\.purpose\b', workflow_steps.text(f))]
         self.assertEqual(readers, [])
 
     def test_mode_conditions_are_MODE_RELEASE(self):
@@ -239,10 +240,10 @@ class CompanionsJobTests(unittest.TestCase):
 
     def test_only_hyper_companions_declares_the_key(self):
         declaring = [f.name for f in forge_files()
-                     if 'HYPER_COMPANION_APP_KEY' in (yaml_lite.load(f.read_text()).get('on') or {}).get('workflow_call', {}).get('secrets', {})]
+                     if 'HYPER_COMPANION_APP_KEY' in (workflow_steps.workflow(f).get('on') or {}).get('workflow_call', {}).get('secrets', {})]
         self.assertEqual(declaring, [COMPANIONS.name])
         # And only it reads the secret, in the key check and the mint.
-        readers = [f.name for f in forge_files() if 'secrets.HYPER_COMPANION_APP_KEY' in f.read_text()]
+        readers = [f.name for f in forge_files() if 'secrets.HYPER_COMPANION_APP_KEY' in workflow_steps.text(f)]
         self.assertEqual(readers, [COMPANIONS.name])
         users = [s['name'] for s in self.steps if 'secrets.HYPER_COMPANION_APP_KEY' in str(s)]
         self.assertEqual(users, ['The App key is here', 'Mint a read-only token for the companion repositories'])
@@ -378,8 +379,8 @@ GUARD = 'No companion override or .companions/ in release mode'
 
 class FetchCompanionsActionTests(unittest.TestCase):
     def setUp(self):
-        self.text = FETCH.read_text()
-        self.action = yaml_lite.load(self.text)
+        self.text = workflow_steps.text(FETCH)
+        self.action = workflow_steps.workflow(FETCH)
         self.steps = self.action['runs']['steps']
 
     def step(self, name):
@@ -404,7 +405,7 @@ class FetchCompanionsActionTests(unittest.TestCase):
         # The plan step reads the block before anything else, and only it is unconditional.
         self.assertEqual([s['name'] for s in self.steps if condition(s) is None], ['The companions this leg takes'])
         self.assertEqual(self.step('The companions this leg takes')['run'], 'bash "$GITHUB_ACTION_PATH/plan.sh"')
-        self.assertIn('"$python" "$FORGE_SCRIPTS/companion_fetch.py" plan --root "$ROOT"', PLAN.read_text())
+        self.assertIn('"$python" "$FORGE_SCRIPTS/companion_fetch.py" plan --root "$ROOT"', workflow_steps.text(PLAN))
         self.assertEqual(self.step('The companions this leg takes')['id'], 'plan')
         self.assertIn('hyper_mode.py', self.step('The mode this run is in')['run'])
         self.assertEqual(self.step('The mode this run is in')['id'], 'mode')
@@ -472,11 +473,11 @@ class FetchCompanionsActionTests(unittest.TestCase):
         self.assertEqual(len(rooted), 5)
         # The plan's own call is in plan.sh, given the same environment.
         rooted.append(self.step('The companions this leg takes'))
-        self.assertIn('--root "$ROOT"', PLAN.read_text())
-        self.assertNotIn('--root .', PLAN.read_text())
+        self.assertIn('--root "$ROOT"', workflow_steps.text(PLAN))
+        self.assertNotIn('--root .', workflow_steps.text(PLAN))
         for step in rooted:
             with self.subTest(step=step['name']):
-                self.assertIn('--root "$ROOT"', step['run'] if step.get('id') != 'plan' else PLAN.read_text())
+                self.assertIn('--root "$ROOT"', step['run'] if step.get('id') != 'plan' else workflow_steps.text(PLAN))
                 self.assertEqual(step['env']['ROOT'], '${{ inputs.root }}')
         self.assertNotIn('--root .', self.text)
         for name in ('Stage and verify this leg\'s artifacts', 'Write .companions/env',
@@ -523,7 +524,7 @@ def job_steps(job):
         yield step, None
         uses = str(step.get('uses', ''))
         if uses.startswith(LOCAL_ACTION):
-            action = yaml_lite.load((ACTIONS / uses[len(LOCAL_ACTION):] / 'action.yml').read_text())
+            action = workflow_steps.workflow(ACTIONS / uses[len(LOCAL_ACTION):] / 'action.yml')
             for inner in action['runs'].get('steps') or []:
                 yield inner, step
 
@@ -534,7 +535,7 @@ class ResolvedPythonTests(unittest.TestCase):
     one, a leg with no block still passes, as it did before the action ran any Python."""
 
     def test_every_step_of_the_action_runs_the_resolved_python(self):
-        action = yaml_lite.load(FETCH.read_text())
+        action = workflow_steps.workflow(FETCH)
         for step in action['runs']['steps']:
             run = step.get('run', '')
             with self.subTest(step=step['name']):
@@ -543,7 +544,7 @@ class ResolvedPythonTests(unittest.TestCase):
                     continue
                 self.assertTrue(run.startswith('"$PYTHON" "$FORGE_SCRIPTS/'), run)
                 self.assertEqual(step['env']['PYTHON'], '${{ steps.plan.outputs.python }}')
-        plan = PLAN.read_text()
+        plan = workflow_steps.text(PLAN)
         self.assertIn("for candidate in python3 python 'py -3'; do", plan)
         self.assertIn('assert sys.version_info >= (3, 11)', plan)
         self.assertIn('*WindowsApps*) continue', plan)
@@ -552,7 +553,7 @@ class ResolvedPythonTests(unittest.TestCase):
     def test_every_companion_script_a_leg_runs_is_the_fetchs_python(self):
         checked = 0
         for path, job_name, _listed, fetch_id, _index in fetching_steps(local=False):
-            job = yaml_lite.load(path.read_text())['jobs'][job_name]
+            job = workflow_steps.workflow(path)['jobs'][job_name]
             for step, call in job_steps(job):
                 run = str(step.get('run', ''))
                 if not COMPANION_SCRIPT.search(run) or str(step.get('uses', '')) or call and call.get('uses') == FETCH_USES:
@@ -576,12 +577,9 @@ class ResolvedPythonTests(unittest.TestCase):
         self.assertGreater(checked, 30)
 
     def test_every_python3_on_a_windows_leg_is_the_fetchs(self):
-        import companion_map
         kept = set()
         for path in sorted(WORKFLOWS.glob('*.yml')):
-            if path.name in companion_map.LEGACY_WORKFLOWS:
-                continue
-            for job_name, job in (yaml_lite.load(path.read_text()).get('jobs') or {}).items():
+            for job_name, job in (workflow_steps.workflow(path).get('jobs') or {}).items():
                 if not windows_capable(job):
                     continue
                 for step, call in job_steps(job):
@@ -625,7 +623,7 @@ class ResolvedPythonTests(unittest.TestCase):
                    'FORGE_SCRIPTS': str(SCRIPTS), 'ROOT': str(root), 'LEG': 'hyper-test-c.yml:smoke:win-arm64',
                    'ECOSYSTEMS': ''}
             result = subprocess.run([bash, str(PLAN)], env=env, capture_output=True, text=True, timeout=120)
-            return result, output.read_text()
+            return result, workflow_steps.text(output)
 
     # The WindowsApps alias: on PATH, runs nothing, exits non-zero.
     ALIAS = '#!/bin/sh\necho "Python was not found; run without arguments to install from the Microsoft Store" >&2\nexit 49\n'
@@ -713,7 +711,7 @@ class FetchStepTests(unittest.TestCase):
         found = {}
         for leg in companion_map.legs():
             ecosystems = companion_map.ecosystems_for(leg)
-            if leg.workflow not in companion_map.LEGACY_WORKFLOWS and set(ecosystems) & WIRED:
+            if set(ecosystems) & WIRED:
                 found.setdefault((leg.workflow, leg.job), leg)
         return found
 
@@ -724,7 +722,7 @@ class FetchStepTests(unittest.TestCase):
         self.assertLessEqual(set(DEFERRED), set(legs))
         for (workflow, job_name), leg in sorted(legs.items()):
             with self.subTest(leg=f'{workflow}:{job_name}'):
-                job = yaml_lite.load((WORKFLOWS / workflow).read_text())['jobs'][job_name]
+                job = workflow_steps.workflow(WORKFLOWS / workflow)['jobs'][job_name]
                 steps = job['steps']
                 fetches = [i for i, s in enumerate(steps) if s.get('uses') == FETCH_USES]
                 ecosystems = set(companion_map.ecosystems_for(leg))
@@ -794,7 +792,7 @@ class FetchStepTests(unittest.TestCase):
                   'companion_cargo "$GITHUB_WORKSPACE" "$GITHUB_WORKSPACE" "$GITHUB_WORKSPACE/rust"\n')
         found, sdists = 0, 0
         for workflow in sorted(WORKFLOWS.glob('hyper-*.yml')):
-            for job_name, job in (yaml_lite.load(workflow.read_text()).get('jobs') or {}).items():
+            for job_name, job in (workflow_steps.workflow(workflow).get('jobs') or {}).items():
                 steps = job.get('steps') or []
                 if not any(s.get('uses') == FETCH_USES for s in steps):
                     continue
@@ -821,7 +819,7 @@ class FetchStepTests(unittest.TestCase):
             if 'python' not in companion_map.ecosystems_for(leg):
                 continue
             with self.subTest(leg=f'{workflow}:{job_name}'):
-                steps = yaml_lite.load((WORKFLOWS / workflow).read_text())['jobs'][job_name]['steps']
+                steps = workflow_steps.workflow(WORKFLOWS / workflow)['jobs'][job_name]['steps']
                 index = next(i for i, s in enumerate(steps) if s.get('uses') == FETCH_USES)
                 mode = (steps[index].get('env') or {}).get('HYPER_COMPANION_PYTHON')
                 later = '\n'.join(str(s.get('run', '')) + str(s.get('with', '')) for s in steps[index + 1:])
@@ -841,7 +839,7 @@ class FetchStepTests(unittest.TestCase):
         self.assertEqual(seen, {'hyper-build-wheels.yml:build-sdist': 'none', 'hyper-build-wheels.yml:build-wheels': 'none',
                                 'hyper-build-wheels.yml:sdist-fallthrough': 'none',
                                 'hyper-test-python.yml:test': 'setup-python', 'hyper-test-python.yml:test-musl': 'none'})
-        job = yaml_lite.load((WORKFLOWS / 'hyper-test-python.yml').read_text())['jobs']['test']
+        job = workflow_steps.workflow(WORKFLOWS / 'hyper-test-python.yml')['jobs']['test']
         for name in ('Test Python bindings', 'Test Python bindings — free-threaded'):
             step = next(s for s in job['steps'] if s.get('name') == name)
             self.assertEqual(step['env']['COMPANIONS'], '${{ steps.companions.outputs.active }}', name)
@@ -888,7 +886,7 @@ class FetchStepTests(unittest.TestCase):
         for (workflow, job_name), leg in sorted(self.wired_legs().items()):
             if 'python' not in companion_map.ecosystems_for(leg):
                 continue
-            steps = yaml_lite.load((WORKFLOWS / workflow).read_text())['jobs'][job_name]['steps']
+            steps = workflow_steps.workflow(WORKFLOWS / workflow)['jobs'][job_name]['steps']
             index = next(i for i, s in enumerate(steps) if s.get('uses') == FETCH_USES)
             for step in steps[index + 1:]:
                 run = str(step.get('run', ''))
@@ -911,7 +909,7 @@ class FetchStepTests(unittest.TestCase):
                     self.assertFalse(self.INSTALL.search(run, origin), 'an install after the last proof')
         self.assertEqual(covered, set(self.ORIGIN_ORDER))
         # The musl suite's interpreter, inside its container.
-        text = (WORKFLOWS.parent / 'actions' / 'musl-suite' / 'suite-musl.sh').read_text()
+        text = workflow_steps.text(WORKFLOWS.parent / 'actions' / 'musl-suite' / 'suite-musl.sh')
         at = 0
         for needle in ('companion_python /src /forge python3 wire', 'pip install -q --root-user-action=ignore pytest /wheels/*.whl',
                        'companion_python /src /forge python3 origin', 'pytest -q'):
@@ -919,7 +917,7 @@ class FetchStepTests(unittest.TestCase):
         self.assertFalse(self.INSTALL.search(text, text.index('companion_python /src /forge python3 origin')))
 
     def test_pyodide_suite_proves_the_pinned_wheel(self):
-        job = yaml_lite.load((WORKFLOWS / 'hyper-build-wheels.yml').read_text())['jobs']['build-pyodide-wheel']
+        job = workflow_steps.workflow(WORKFLOWS / 'hyper-build-wheels.yml')['jobs']['build-pyodide-wheel']
         names = [s.get('name') or s.get('uses') for s in job['steps']]
         deps = next(s for s in job['steps'] if s.get('id') == 'pyodide-deps')
         self.assertIn('companion_wire.py pyodide --root . --deps "$RUNNER_TEMP/pyodide-deps"', deps['run'])
@@ -927,7 +925,7 @@ class FetchStepTests(unittest.TestCase):
         suite = next(s for s in job['steps'] if str(s.get('uses', '')).endswith('/pyodide-suite'))
         self.assertEqual(suite['with']['dependency_sums'], '${{ steps.pyodide-deps.outputs.sums }}')
         self.assertLess(names.index(deps['name']), job['steps'].index(suite))
-        action = yaml_lite.load((ACTIONS / 'pyodide-suite' / 'action.yml').read_text())
+        action = workflow_steps.workflow(ACTIONS / 'pyodide-suite' / 'action.yml')
         # The browser pass installs the dependency wheels first, as at HEAD (it cannot reach
         # PyPI); the Node pass, which at HEAD let micropip resolve them from PyPI, takes them
         # only with a pin, so a leg without one runs exactly as before.
@@ -967,7 +965,7 @@ class FetchStepTests(unittest.TestCase):
                 continue
             covered.add((workflow, job_name))
             with self.subTest(leg=f'{workflow}:{job_name}'):
-                steps = yaml_lite.load((WORKFLOWS / workflow).read_text())['jobs'][job_name]['steps']
+                steps = workflow_steps.workflow(WORKFLOWS / workflow)['jobs'][job_name]['steps']
                 index = next(i for i, s in enumerate(steps) if s.get('uses') == FETCH_USES)
                 fetch = steps[index]
                 # The wiring runs Bun under Node's scripts (pm pack, install --lockfile-only): the
@@ -1000,14 +998,14 @@ class FetchStepTests(unittest.TestCase):
                     self.assertLess(setups[-1], names.index(origin), 'the proof runs under the x64 Node')
         self.assertEqual(covered, set(self.NPM_ORDER) | {('hyper-test-typescript.yml', 'test-musl')})
         # browser-smoke installs and bundles in one step (HEAD's): its proof follows it.
-        steps = yaml_lite.load((WORKFLOWS / 'hyper-build-wasm.yml').read_text())['jobs']['build-node-wasi']['steps']
+        steps = workflow_steps.workflow(WORKFLOWS / 'hyper-build-wasm.yml')['jobs']['build-node-wasi']['steps']
         names = [s.get('name') for s in steps]
         page = names.index('The page took the pinned companion')
         self.assertEqual(page, names.index('The package bundled into a page, in headless Chrome') + 1)
         self.assertIn('--dir typescript/browser-smoke --installed', steps[page]['run'])
         # The musl suite: the build container wires before the install and proves after it, before the
         # build and the suite; Bun's installs the tarball itself and proves it before `bun run test:bun`.
-        text = (WORKFLOWS.parent / 'actions' / 'musl-suite' / 'suite-musl.sh').read_text()
+        text = workflow_steps.text(WORKFLOWS.parent / 'actions' / 'musl-suite' / 'suite-musl.sh')
         at = 0
         for needle in ('companion_cargo /src /work /work/rust /work/typescript',
                        'companion_npm /src /work /forge /work/typescript wire', 'bun install --frozen-lockfile',
@@ -1037,7 +1035,7 @@ class FetchStepTests(unittest.TestCase):
                                  ('test-osx-x64', {'Test Java (JNI) on an x64 JDK, primary and floor': ''}),
                                  ('test-musl', {})):
             with self.subTest(job=job_name):
-                steps = yaml_lite.load((WORKFLOWS / 'hyper-test-java.yml').read_text())['jobs'][job_name]['steps']
+                steps = workflow_steps.workflow(WORKFLOWS / 'hyper-test-java.yml')['jobs'][job_name]['steps']
                 fetch = next(i for i, s in enumerate(steps) if s.get('uses') == FETCH_USES)
                 self.assertEqual(steps[fetch]['id'], 'companions')
                 jdks = [i for i, s in enumerate(steps) if str(s.get('uses', '')).startswith('actions/setup-java@')]
@@ -1054,31 +1052,33 @@ class FetchStepTests(unittest.TestCase):
 
     def test_comments_stay_on_the_steps_they_document(self):
         # A proof step goes in above the comment of the step it precedes, never between the two.
-        text = (WORKFLOWS / 'hyper-test-csharp.yml').read_text()
+        # The C# steps are the suite action's, at an action's indentation.
+        text = workflow_steps.text(WORKFLOWS / 'hyper-test-csharp.yml')
         for comment, step in (
-                ('      # single-TFM project loads either way.\n',
-                 "      - name: Test C# bindings against this platform's native lib\n"),
-                ('      # is identical to MSBuild and left alone everywhere.\n',
-                 '      - name: Native AOT publish (zero trim warnings required)\n'),
-                ("      # folder's copy proven to be the feed's, byte for byte, right before the suite.\n",
-                 '      - name: The suite takes the pinned companion\n'),
-                ('      # proven the same way, right before the publish.\n',
-                 '      - name: The Native AOT publish takes the pinned companion\n')):
+                ('    # single-TFM project loads either way.\n',
+                 "    - name: Test C# bindings against this platform's native lib\n"),
+                ('    # is identical to MSBuild and left alone everywhere.\n',
+                 '    - name: Native AOT publish (zero trim warnings required)\n'),
+                ("    # folder's copy proven to be the feed's, byte for byte, right before the suite.\n",
+                 '    - name: The suite takes the pinned companion\n'),
+                ('    # proven the same way, right before the publish.\n',
+                 '    - name: The Native AOT publish takes the pinned companion\n')):
             with self.subTest(step=step.strip()):
-                self.assertIn(comment + step, text)
-        # The fetch goes in above the comments of the steps it precedes in hyper-core.yml too.
-        core = (WORKFLOWS / 'hyper-core.yml').read_text()
+                self.assertIn('\n' + comment + step, text)
+        # The fetch goes in above the comments of the steps it precedes in the core's steps too:
+        # the desktop legs' in the suite action, the osx-x64 job's in hyper-core.yml.
+        core = workflow_steps.text(WORKFLOWS / 'hyper-core.yml')
         for comment, step in (
-                ('      # builds the library without std, abort-on-panic, output in target/release/.\n',
-                 '      - name: Build native core (release)\n'),
+                ('    # builds the library without std, abort-on-panic, output in target/release/.\n',
+                 '    - name: Build native core (release)\n'),
                 ('      # the failure is "installing Rosetta" rather than a test binary that will not start.\n',
                  '      - name: Make sure Rosetta 2 is there to run the x86_64 tests\n')):
             with self.subTest(step=step.strip()):
-                self.assertIn(comment + step, core)
+                self.assertIn('\n' + comment + step, core)
         self.assertNotIn('\n\n\n', core)
 
     def test_csharp_legs_set_up_dotnet_first_and_prove_the_origin_after_each_restore(self):
-        steps = yaml_lite.load((WORKFLOWS / 'hyper-test-csharp.yml').read_text())['jobs']['test']['steps']
+        steps = workflow_steps.workflow(WORKFLOWS / 'hyper-test-csharp.yml')['jobs']['test']['steps']
         fetch = next(i for i, s in enumerate(steps) if s.get('uses') == FETCH_USES)
         self.assertEqual(steps[fetch]['id'], 'companions')
         self.assertLess(self._index(steps, 'actions/setup-dotnet@0f4a354dd5547a28c70b7853dbd95d5b67886e73'), fetch)
@@ -1101,11 +1101,11 @@ class FetchStepTests(unittest.TestCase):
                        '"$FETCH_PYTHON" .hyperforge/.github/scripts/companion_origin.py csharp --root . --dir "$(dirname "$AOT_PROJECT")" --installed'):
             at = proof['run'].index(needle, at) + len(needle)
         # The musl leg packs on the runner: the SDK first.
-        musl = yaml_lite.load((WORKFLOWS / 'hyper-test-csharp.yml').read_text())['jobs']['test-musl']['steps']
+        musl = workflow_steps.workflow(WORKFLOWS / 'hyper-test-csharp.yml')['jobs']['test-musl']['steps']
         fetch = next(i for i, s in enumerate(musl) if s.get('uses') == FETCH_USES)
         self.assertLess(self._index(musl, 'actions/setup-dotnet@0f4a354dd5547a28c70b7853dbd95d5b67886e73'), fetch)
         # Blazor: the check's own project restored and proven right before the check.
-        blazor = yaml_lite.load((WORKFLOWS / 'hyper-build-wasm.yml').read_text())['jobs']['test-blazor']['steps']
+        blazor = workflow_steps.workflow(WORKFLOWS / 'hyper-build-wasm.yml')['jobs']['test-blazor']['steps']
         fetch = next(i for i, s in enumerate(blazor) if s.get('uses') == FETCH_USES)
         self.assertEqual(blazor[fetch]['id'], 'companions')
         self.assertEqual(blazor[fetch]['with']['leg'], 'hyper-build-wasm.yml:test-blazor')
@@ -1119,7 +1119,7 @@ class FetchStepTests(unittest.TestCase):
             at = proof['run'].index(needle, at) + len(needle)
 
     def test_musl_java_and_csharp_branches_wire_and_prove_before_each_suite(self):
-        text = (ACTIONS / 'musl-suite' / 'suite-musl.sh').read_text()
+        text = workflow_steps.text(ACTIONS / 'musl-suite' / 'suite-musl.sh')
         for branch, needles in (
                 ('java', ('extra_env=(-v "$forge_scripts:/forge:ro")', 'cp -r /src/java /work/java', '. /companion.sh',
                           'companion_java /src /work /forge wire', 'companion_java /src /work /forge origin /work/java',
@@ -1146,11 +1146,11 @@ class FetchStepTests(unittest.TestCase):
     REGION = re.compile(r'^[ \t]*# >>> companion-pins\n.*?^[ \t]*# <<< companion-pins\n', re.M | re.S)
 
     def test_ruby_wasm_proves_the_pinned_gem_between_install_and_rbwasm(self):
-        steps = yaml_lite.load((WORKFLOWS / 'hyper-build-wasm.yml').read_text())['jobs']['build-ruby-wasm']['steps']
+        steps = workflow_steps.workflow(WORKFLOWS / 'hyper-build-wasm.yml')['jobs']['build-ruby-wasm']['steps']
         fetch = next(s for s in steps if s.get('uses') == FETCH_USES)
         self.assertEqual(fetch['with']['leg'], 'hyper-build-wasm.yml:build-ruby-wasm:abi=${{ matrix.abi }}')
         self.assertNotIn('RubyGems', ' '.join(str(s.get('name', '')) for s in steps))
-        text = (ACTIONS / 'ruby-wasm-suite' / 'suite-ruby-wasm.sh').read_text()
+        text = workflow_steps.text(ACTIONS / 'ruby-wasm-suite' / 'suite-ruby-wasm.sh')
         link = text[text.index('\nlink() {'):text.index('\n}\n', text.index('\nlink() {'))]
         at = 0
         for needle in ('companion_wasm\n', 'bundle install\n',
@@ -1174,7 +1174,7 @@ class FetchStepTests(unittest.TestCase):
         # Bundler installs in setup-ruby (bundler-cache), so the proof follows the last
         # setup-ruby of the Ruby the suite runs on and is the step right before the suite.
         PROOF = re.compile(r'companion_origin\.py"? ruby --root \. --dir ruby --installed$')
-        test = yaml_lite.load((WORKFLOWS / 'hyper-test-ruby.yml').read_text())['jobs']['test']['steps']
+        test = workflow_steps.workflow(WORKFLOWS / 'hyper-test-ruby.yml')['jobs']['test']['steps']
         fetch = next(s for s in test if s.get('uses') == FETCH_USES)
         self.assertEqual(fetch['id'], 'companions')
         magnus = [s for s in test if str(s.get('uses', '')).endswith('/ruby-magnus')]
@@ -1190,7 +1190,7 @@ class FetchStepTests(unittest.TestCase):
                   or str(s.get('uses', '')).endswith('/ruby-magnus')]
         self.assertLess(max(setups), fiddle - 1)
         # ruby-magnus: after its setup-ruby, right before its rspec, on the input the job passes.
-        action = yaml_lite.load((ACTIONS / 'ruby-magnus' / 'action.yml').read_text())
+        action = workflow_steps.workflow(ACTIONS / 'ruby-magnus' / 'action.yml')
         self.assertEqual(action['inputs']['companions']['default'], 'false')
         steps = action['runs']['steps']
         rspec = self._index(steps, 'Test Ruby bindings (Magnus backend) — Ruby ${{ inputs.ruby-version }}')
@@ -1202,7 +1202,7 @@ class FetchStepTests(unittest.TestCase):
         self.assertEqual(len(setup), 1)
         self.assertLess(setup[0], rspec - 1)
         # The lint: after setup-ruby's install, before anything runs under Bundler.
-        lint = yaml_lite.load((WORKFLOWS / 'hyper-test-ruby.yml').read_text())['jobs']['test']['steps']
+        lint = workflow_steps.workflow(WORKFLOWS / 'hyper-test-ruby.yml')['jobs']['test']['steps']
         proof = self._index(lint, 'Bundler took the pinned companion')
         self.assertEqual(lint[proof]['if'], "inputs.lint && matrix.rid == 'linux-x64' && steps.companions.outputs.active == 'true'")
         self.assertRegex(lint[proof]['run'], PROOF)
@@ -1210,7 +1210,7 @@ class FetchStepTests(unittest.TestCase):
         self.assertLess(proof, self._index(lint, 'rake docs:check'))
 
     def test_php_legs_prove_the_origin_right_before_the_suite(self):
-        steps = yaml_lite.load((WORKFLOWS / 'hyper-build-php-extension.yml').read_text())['jobs']['build']['steps']
+        steps = workflow_steps.workflow(WORKFLOWS / 'hyper-build-php-extension.yml')['jobs']['build']['steps']
         fetch = next(s for s in steps if s.get('uses') == FETCH_USES)
         self.assertEqual(fetch['id'], 'fetch')
         suite = self._index(steps, 'Test the extension (composer test)')
@@ -1224,7 +1224,7 @@ class FetchStepTests(unittest.TestCase):
         registry = steps[self._index(steps, 'Build the companion extensions')]
         self.assertIn("steps.mode.outputs.companion_mode == 'companion'", registry['if'])
         # The musl legs: in the suite container, after composer install, before the suite.
-        text = (WORKFLOWS.parent / 'scripts' / 'php_ext_musl.sh').read_text()
+        text = workflow_steps.text(WORKFLOWS.parent / 'scripts' / 'php_ext_musl.sh')
         at = 0
         for needle in ('composer install --no-interaction --prefer-dist --no-progress',
                        'python3 /forge/.github/scripts/companion_origin.py php --root /src --installed',
@@ -1238,7 +1238,7 @@ class FetchStepTests(unittest.TestCase):
         github = WORKFLOWS.parent
         for script in ('actions/musl-suite/suite-musl.sh', 'actions/ruby-magnus-musl/build-magnus-musl.sh'):
             with self.subTest(script=script):
-                text = (github / script).read_text()
+                text = workflow_steps.text(github / script)
                 if script.startswith('actions/musl-suite'):
                     text = text[text.index('\n  ruby)\n'):]
                 at = 0
@@ -1250,18 +1250,15 @@ class FetchStepTests(unittest.TestCase):
                 self.assertNotIn('gem install', text[text.index('companion_ruby /src /work /forge origin'):
                                                      text.index('rspec\n', at - len('rspec\n'))])
         self.assertIn('-v "$(dirname "$companion_sh"):/forge:ro"',
-                      (github / 'actions/ruby-magnus-musl/build-magnus-musl.sh').read_text())
+                      workflow_steps.text(github / 'actions/ruby-magnus-musl/build-magnus-musl.sh'))
 
     def test_container_helpers_are_reached_by_a_fetch(self):
         # A container helper does nothing without .companions/env, which only the fetch writes:
-        # every job running one (a legacy workflow's aside) fetches first, or the helper never fires.
-        import companion_map
+        # every job running one fetches first, or the helper never fires.
         helpers = ('/musl-native', '/ruby-magnus-musl')
         found = set()
         for workflow in sorted(WORKFLOWS.glob('hyper-*.yml')):
-            if workflow.name in companion_map.LEGACY_WORKFLOWS:
-                continue
-            for job_name, job in (yaml_lite.load(workflow.read_text()).get('jobs') or {}).items():
+            for job_name, job in (workflow_steps.workflow(workflow).get('jobs') or {}).items():
                 steps = job.get('steps') or []
                 for i, step in enumerate(steps):
                     if str(step.get('uses', '')).endswith(helpers) or 'php_ext_musl.sh' in str(step.get('run', '')):
@@ -1272,7 +1269,7 @@ class FetchStepTests(unittest.TestCase):
                                  'hyper-test-ruby.yml:test-musl', 'hyper-build-php-extension.yml:build'})
         # suite-musl.sh's Node branch, through musl-suite and the floors' direct call.
         for job_name in ('test-musl',):
-            steps = yaml_lite.load((WORKFLOWS / 'hyper-test-typescript.yml').read_text())['jobs'][job_name]['steps']
+            steps = workflow_steps.workflow(WORKFLOWS / 'hyper-test-typescript.yml')['jobs'][job_name]['steps']
             fetch = next(i for i, s in enumerate(steps) if s.get('uses') == FETCH_USES)
             for i, step in enumerate(steps):
                 if str(step.get('uses', '')).endswith('/musl-suite') or 'suite-musl.sh' in str(step.get('run', '')):
@@ -1297,7 +1294,7 @@ class FetchStepTests(unittest.TestCase):
                 ('actions/musl-suite/suite-musl.sh', 'companion_npm /src /work /forge /work/typescript wire',
                  'bun install --frozen-lockfile')):
             with self.subTest(script=script):
-                text = (github / script).read_text()
+                text = workflow_steps.text(github / script)
                 self.assertEqual(text.count(call), 1)
                 self.assertLess(text.index(call), text.index(build))
                 self.assertRegex(text, r'\. /(companion\.sh|forge/\.github/scripts/companion_container\.sh)\n')
@@ -1364,7 +1361,7 @@ class FetchStepTests(unittest.TestCase):
                                   'turn it off, or list it in NO_CACHE with why it caches nothing')
         # The caches the decision covers, so a renamed action or a moved step fails here.
         self.assertEqual({k: len(v) for k, v in seen.items() if k in KEYED_KINDS},
-                         {'actions/cache': 3, 'actions/cache/restore': 1, 'actions/cache/save': 1,
+                         {'actions/cache': 2, 'actions/cache/restore': 1, 'actions/cache/save': 1,
                           'r-lib/actions/setup-r-dependencies': 4, 'ruby/setup-ruby': 5, SEMVER: 1})
         # Every NO_CACHE entry is still in use, so the table cannot hide a stale reason.
         self.assertLessEqual(set(NO_CACHE), set(seen))
@@ -1389,18 +1386,18 @@ class FetchStepTests(unittest.TestCase):
         # interpreter the job builds afresh: each reads .companions/env itself, or sources
         # companion_container.sh, whose every helper does.
         github = WORKFLOWS.parent
-        helper = (SCRIPTS / 'companion_container.sh').read_text()
+        helper = workflow_steps.text(SCRIPTS / 'companion_container.sh')
         self.assertIn('.companions/env', helper)
         for function in re.findall(r'^(companion_(?:cargo|go|python|ruby|java|csharp|npm|swift|c))\(\)', helper, re.M):
             with self.subTest(helper=function):
                 body = helper[helper.index(f'{function}() {{'):]
                 body = body[:body.index('\n}\n')]
                 self.assertTrue(re.search(r'\.companions/env|companion_record ', body), f'{function} never reads it')
-        guard = (github / 'actions/pyodide-suite/companion-guard.mjs').read_text()
+        guard = workflow_steps.text(github / 'actions/pyodide-suite/companion-guard.mjs')
         self.assertIn('".companions",\n    "env"', guard)
         for script in ISOLATED_ENVIRONMENTS:
             with self.subTest(script=script):
-                text = (github / script).read_text()
+                text = workflow_steps.text(github / script)
                 self.assertTrue('.companions/env' in text or 'companion_container.sh' in text
                                 or ('from "./companion-guard.mjs"' in text and '\nrequirePinnedSums();\n' in text),
                                 f'{script} never reads .companions/env')
@@ -1408,7 +1405,7 @@ class FetchStepTests(unittest.TestCase):
         starts = re.compile(r'\bdocker run\b|\bpodman run\b')
         runners = {p.relative_to(github).as_posix() for p in [*github.glob('actions/*/*'), *SCRIPTS.glob('*')]
                    if p.is_file() and p.suffix in ('.sh', '.mjs', '.py', '.rb') and not p.name.startswith('test_')
-                   and starts.search(p.read_text(errors='replace'))}
+                   and starts.search(workflow_steps.text(p, errors='replace'))}
         self.assertLessEqual(runners - set(CONTAINER_SCRIPTS_EXEMPT), set(ISOLATED_ENVIRONMENTS))
         for script in CONTAINER_SCRIPTS_EXEMPT:
             with self.subTest(exempt=script):
@@ -1420,7 +1417,7 @@ class FetchStepTests(unittest.TestCase):
         builds = re.compile(r'\bdocker run\b|\bpodman run\b|\bin_image\b|/v/bin/pip" install')
         found, exempt = set(), set()
         for workflow in sorted(WORKFLOWS.glob('*.yml')):
-            for job_name, job in (yaml_lite.load(workflow.read_text()).get('jobs') or {}).items():
+            for job_name, job in (workflow_steps.workflow(workflow).get('jobs') or {}).items():
                 for step in job.get('steps') or []:
                     run = str(step.get('run', ''))
                     if not builds.search(run):
@@ -1500,18 +1497,18 @@ class FetchStepTests(unittest.TestCase):
         imported = 'import { PINNED_INSTALLED, distName, readSums, requirePinnedSums } from "./companion-guard.mjs";'
         for script in ('suite-pyodide.mjs', 'browser-pyodide.mjs'):
             with self.subTest(script=script):
-                text = (directory / script).read_text()
+                text = workflow_steps.text(directory / script)
                 self.assertIn(imported, text)
                 for copied in ('_PYODIDE_REQ', '[0-9a-f]{64}', 'micropip.list()', '.replace(/[-_.]+/g'):
                     self.assertNotIn(copied, text)
-        copy = next(s for s in yaml_lite.load((directory / 'action.yml').read_text())['runs']['steps']
+        copy = next(s for s in workflow_steps.workflow(directory / 'action.yml')['runs']['steps']
                     if 'suite-pyodide.mjs" ' in str(s.get('run', '')))
         self.assertIn('"$GITHUB_ACTION_PATH/companion-guard.mjs" "$work/"', copy['run'])
 
     def test_pyodide_suite_looks_where_the_fetch_wrote(self):
         # Each call's companions_root is its job's fetch root, so the guard reads the env file the
         # fetch wrote; both passes take it.
-        action = yaml_lite.load((ACTIONS / 'pyodide-suite' / 'action.yml').read_text())
+        action = workflow_steps.workflow(ACTIONS / 'pyodide-suite' / 'action.yml')
         self.assertEqual(action['inputs']['companions_root']['default'], '.')
         passes = [s for s in action['runs']['steps'] if 'node ' in str(s.get('run', ''))]
         self.assertEqual(len(passes), 2)
@@ -1519,7 +1516,7 @@ class FetchStepTests(unittest.TestCase):
             self.assertEqual(step['env']['PYODIDE_SUITE_COMPANIONS'], '${{ inputs.companions_root }}')
         calls = 0
         for path in sorted(WORKFLOWS.glob('*.yml')):
-            for job_name, job in (yaml_lite.load(path.read_text()).get('jobs') or {}).items():
+            for job_name, job in (workflow_steps.workflow(path).get('jobs') or {}).items():
                 steps = job.get('steps') or []
                 for step in steps:
                     if str(step.get('uses', '')).endswith('/pyodide-suite'):
@@ -1539,7 +1536,7 @@ class FetchStepTests(unittest.TestCase):
         boards = [p for glob in companion_map.PRODUCER_GLOBS for p in sorted(WORKFLOWS.glob(glob))]
         checked, unfetched = set(), set()
         for workflow in boards:
-            for job_name, job in (yaml_lite.load(workflow.read_text()).get('jobs') or {}).items():
+            for job_name, job in (workflow_steps.workflow(workflow).get('jobs') or {}).items():
                 steps = job.get('steps') or []
                 if not steps:
                     continue
@@ -1549,7 +1546,7 @@ class FetchStepTests(unittest.TestCase):
                              and (workflow.name, job_name, s.get('name')) not in NO_COMPANION_STEPS]
                 with self.subTest(job=where):
                     if not fetches:
-                        if resolving and workflow.name not in companion_map.LEGACY_WORKFLOWS:
+                        if resolving:
                             unfetched.add(where)
                         continue
                     checked.add(where)
@@ -1558,11 +1555,10 @@ class FetchStepTests(unittest.TestCase):
                     self.assertEqual(early, [], 'resolves before the fetch')
         self.assertEqual(unfetched, set(NO_FETCH))
         # Not a job-level `container:` job either (the spec's table names it so; Task 17 fixes that).
-        test_swift = yaml_lite.load((WORKFLOWS / 'hyper-test-swift.yml').read_text())['jobs']['test']
+        test_swift = workflow_steps.workflow(WORKFLOWS / 'hyper-test-swift.yml')['jobs']['test']
         self.assertNotIn('container', test_swift)
-        # Every wired leg, and the legacy static Swift workflow, which still fetches.
-        self.assertEqual(checked, {f'{w}:{j}' for w, j in self.wired_legs()}
-                         | {'hyper-test-swift-static.yml:test-swift-static'})
+        # Every wired leg, and no other.
+        self.assertEqual(checked, {f'{w}:{j}' for w, j in self.wired_legs()})
 
 
 # Local composite actions a fetching job calls, whose steps run in that job.
@@ -1574,7 +1570,7 @@ def fetching_steps(local=True):
     Forge workflow that fetches the companions. With `local`, a local action's steps follow its
     call, at the call's index, with the call's `with` as their `inputs`."""
     for path in sorted(WORKFLOWS.glob('*.yml')):
-        for job_name, job in (yaml_lite.load(path.read_text()).get('jobs') or {}).items():
+        for job_name, job in (workflow_steps.workflow(path).get('jobs') or {}).items():
             steps = job.get('steps') or []
             fetches = [i for i, s in enumerate(steps) if s.get('uses') == FETCH_USES]
             if not fetches:
@@ -1585,7 +1581,7 @@ def fetching_steps(local=True):
                 uses = str(step.get('uses', ''))
                 if local and uses.startswith(LOCAL_ACTION) and uses != FETCH_USES:
                     action = WORKFLOWS.parent / 'actions' / uses[len(LOCAL_ACTION):] / 'action.yml'
-                    data = yaml_lite.load(action.read_text())
+                    data = workflow_steps.workflow(action)
                     given = {k: str(v.get('default', '')) for k, v in (data.get('inputs') or {}).items()}
                     given.update({k: str(v) for k, v in (step.get('with') or {}).items()})
                     inner = data['runs'].get('steps') or []
@@ -1709,8 +1705,6 @@ INLINE_CONTAINERS_EXEMPT = {
         'consumes PACKAGE, the staged C archive; its pinned twin runs with a pin',
     ('hyper-pie-acceptance.yml', 'install', 'Install with PIE, then check from a fresh PHP (Alpine)'):
         'release-only: PIE installs the published extension',
-    ('hyper-check-core.yml', 'check-cdylib', 'Build, check, load and call it in Alpine'):
-        'a legacy workflow no board calls',
 }
 
 # What resolves a package on a board, beyond `resolves`: any package manager or build tool
@@ -1773,7 +1767,7 @@ class SuiteRubyWasmTests(unittest.TestCase):
                                     '4.0', 'gem'], cwd=self.root, env=self.env, capture_output=True, text=True)
 
     def calls(self):
-        return self.log.read_text().splitlines() if self.log.exists() else []
+        return workflow_steps.text(self.log).splitlines() if self.log.exists() else []
 
     def test_the_pinned_gem_is_packed_and_proven_before_rbwasm(self):
         result = self.run_stage()
@@ -1791,7 +1785,7 @@ class SuiteRubyWasmTests(unittest.TestCase):
 
     def test_without_the_wiring_the_registry_copy_is_named_and_rbwasm_never_runs(self):
         smoke = self.root / 'ruby' / 'wasm-smoke' / 'Gemfile'
-        smoke.write_text(smoke.read_text().split('\n# The pinned hypercast-wasm')[0] + '\n')
+        smoke.write_text(workflow_steps.text(smoke).split('\n# The pinned hypercast-wasm')[0] + '\n')
         result = self.run_stage()
         self.assertEqual(result.returncode, 1)
         self.assertIn(f'found hypercast-wasm from {self.tmp}/home/.gem/ruby/4.0.0/gems/hypercast-wasm-1.0.0 '
@@ -1836,7 +1830,7 @@ class BuildWheelsInstallTests(unittest.TestCase):
         import os
         import subprocess
         import tempfile
-        job = yaml_lite.load((WORKFLOWS / 'hyper-build-wheels.yml').read_text())['jobs']['build-wheels']
+        job = workflow_steps.workflow(WORKFLOWS / 'hyper-build-wheels.yml')['jobs']['build-wheels']
         run = next(s for s in job['steps'] if s.get('name') == 'Install each wheel and call into it')['run']
         companion = next(line.strip() for line in run.splitlines() if line.strip().startswith("companion='"))
         record = 'printf "%s" "$1"; shift; for a in "$@"; do printf "\\037%s" "$a"; done; printf "\\n"'
@@ -1922,10 +1916,10 @@ class CompanionContainerTests(unittest.TestCase):
         result = self.cargo(out=f'hypercast v1.0.0 ({self.pin}/rust)')
         self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
         self.assertTrue((self.pin / 'rust' / 'Cargo.toml').is_file())
-        config = (self.cargo_home / 'config.toml').read_text()
+        config = workflow_steps.text(self.cargo_home / 'config.toml')
         self.assertIn(f'[patch.crates-io]\nhypercast = {{ path = "{self.pin}/rust" }}', config)
         self.assertIn(f'cargo tree -i hypercast --locked --all-features --depth 0 --prefix none --color never '
-                      f'--manifest-path {self.work}/rust/Cargo.toml', self.calls.read_text())
+                      f'--manifest-path {self.work}/rust/Cargo.toml', workflow_steps.text(self.calls))
 
     def test_cargo_registry_copy_is_rejected(self):
         result = self.cargo(out='hypercast v1.0.0')
@@ -1937,7 +1931,7 @@ class CompanionContainerTests(unittest.TestCase):
         # Every recorded shape of Cargo's warning (fixtures/origin/rust/), coloured ones included.
         for name in ('unused.stderr', 'unused-color.stderr', 'unused-old.stderr', 'unused-old-color.stderr'):
             with self.subTest(stderr=name):
-                unused = (WORKFLOWS.parent / 'scripts' / 'fixtures' / 'origin' / 'rust' / name).read_text()
+                unused = workflow_steps.text(WORKFLOWS.parent / 'scripts' / 'fixtures' / 'origin' / 'rust' / name)
                 result = self.cargo(out=f'hypercast v1.0.0 ({self.pin}/rust)',
                                     err=unused.replace('@ROOT@', str(self.work)))
                 self.assertEqual(result.returncode, 1, result.stdout)
@@ -1961,7 +1955,7 @@ class CompanionContainerTests(unittest.TestCase):
         self.assertEqual((after.st_ino, after.st_mtime_ns), (before.st_ino, before.st_mtime_ns))
         self.assertEqual(sorted(p.name for p in pin.iterdir()), ['Cargo.toml'])
         self.assertFalse((self.src / '.companions' / 'hypercast' / '.companions').exists())
-        self.assertIn(f'hypercast = {{ path = "{pin}" }}', (self.cargo_home / 'config.toml').read_text())
+        self.assertIn(f'hypercast = {{ path = "{pin}" }}', workflow_steps.text(self.cargo_home / 'config.toml'))
 
     def test_cargo_keeps_an_identical_patch_and_still_proves_it(self):
         # The host's own $CARGO_HOME, where fetch-companions already wrote the same entry: a
@@ -1972,9 +1966,9 @@ class CompanionContainerTests(unittest.TestCase):
         config.write_text(held)
         result = self.cargo(out=f'hypercast v1.0.0 ({self.pin}/rust)')
         self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
-        self.assertEqual(config.read_text(), held)
+        self.assertEqual(workflow_steps.text(config), held)
         self.assertIn('already holds', result.stdout)
-        self.assertIn('cargo tree -i hypercast --locked', self.calls.read_text())
+        self.assertIn('cargo tree -i hypercast --locked', workflow_steps.text(self.calls))
         result = self.cargo(out='hypercast v1.0.0')
         self.assertEqual(result.returncode, 1)
         self.assertIn('from a registry (crates.io)', result.stdout)
@@ -1985,7 +1979,7 @@ class CompanionContainerTests(unittest.TestCase):
         config.write_text(held)
         result = self.cargo(out=f'hypercast v1.0.0 ({self.pin}/rust)')
         self.assertEqual(result.returncode, 1)
-        self.assertEqual(config.read_text(), held)
+        self.assertEqual(workflow_steps.text(config), held)
         self.assertIn(f'::error::{config} already has a [patch.crates-io] table without '
                       f'hypercast = {{ path = "{self.pin}/rust" }}', result.stdout)
         self.assertFalse(self.calls.exists())
@@ -2020,13 +2014,13 @@ class CompanionContainerTests(unittest.TestCase):
         self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
         # The Forge's own scripts, run by the container's interpreter on the mounted checkout:
         # the pinned file installed into that interpreter, then its origin proven there.
-        self.assertEqual(self.calls.read_text().splitlines(), [
+        self.assertEqual(workflow_steps.text(self.calls).splitlines(), [
             f'python3 /forge/companion_wire.py python --root {self.src} --python {stub}',
             f'python3 /forge/companion_origin.py python --root {self.src} --python {stub}'])
         self.calls.unlink()
         result, _ = self.python('origin')
         self.assertEqual(result.returncode, 0)
-        self.assertEqual(self.calls.read_text().splitlines(),
+        self.assertEqual(workflow_steps.text(self.calls).splitlines(),
                          [f'python3 /forge/companion_origin.py python --root {self.src} --python {stub}'])
 
     def test_python_failure_stops_the_container(self):
@@ -2118,7 +2112,7 @@ class CompanionContainerTests(unittest.TestCase):
                 result = self.ruby('origin', out=facts)
                 self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
                 self.assertIn('Ruby 4.0.2 (', result.stdout)
-        self.assertIn('ruby /forge/companion_ruby.rb hypercast', self.calls.read_text())
+        self.assertIn('ruby /forge/companion_ruby.rb hypercast', workflow_steps.text(self.calls))
 
     def test_ruby_origin_registry_copy_is_rejected(self):
         self.ruby_pin()
@@ -2167,7 +2161,7 @@ class CompanionContainerTests(unittest.TestCase):
         call = f'companion_go "{self.src}" "{self.work}" "{self.work}/go"'
         result = self.run_sh(call, out=f'{self.pin}/go')
         self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
-        self.assertIn(f'go mod edit -replace=github.com/SkunkWerkx/HyperCast/go={self.pin}/go', self.calls.read_text())
+        self.assertIn(f'go mod edit -replace=github.com/SkunkWerkx/HyperCast/go={self.pin}/go', workflow_steps.text(self.calls))
         # go list still giving the host's path: the rewrite didn't take.
         result = self.run_sh(call, out='/home/runner/work/x/.companions/hypercast/go')
         self.assertEqual(result.returncode, 1)
@@ -2214,7 +2208,7 @@ class CompanionJvmDotnetContainerTests(unittest.TestCase):
                 companion_wire.wire_csharp(self.src, env, run=tw.FakeDotnetPack(), environ={})
         (self.src / '.companions' / 'env').write_text(''.join(f'{k}={v}\n' for k, v in env.items()))
         shutil.copytree(self.src / eco, self.work / eco)
-        self.record = dict(l.split('=', 1) for l in (self.src / '.companions' / f'hypercast-{eco}.record').read_text().splitlines())
+        self.record = dict(l.split('=', 1) for l in workflow_steps.text(self.src / '.companions' / f'hypercast-{eco}.record').splitlines())
 
     def run_sh(self, call, out='', err='', code=0):
         import os
@@ -2235,7 +2229,7 @@ class CompanionJvmDotnetContainerTests(unittest.TestCase):
         return self.run_sh(f'companion_java "{self.src}" "{self.work}" "{SCRIPTS}" {step} "{self.work}/java"', **kwargs)
 
     def recorded(self, name, suffix):
-        return ((SCRIPTS / 'fixtures' / 'origin' / 'java' / f'{name}.{suffix}').read_text()
+        return (workflow_steps.text(SCRIPTS / 'fixtures' / 'origin' / 'java' / f'{name}.{suffix}')
                 .replace('@ROOT@', self.work.as_posix()).replace('@HOME@', str(self.base))
                 .replace('@SHA256@', self.record['sha256']))
 
@@ -2248,9 +2242,9 @@ class CompanionJvmDotnetContainerTests(unittest.TestCase):
         self.assertEqual((self.work / self.record['jar']).read_bytes(), (self.src / self.record['jar']).read_bytes())
         # The Forge's script, unchanged, and the properties companion_wire.py would write, byte for
         # byte, with the container's repository.
-        self.assertEqual((self.gradle_home / 'init.d' / 'companions.gradle').read_text(),
-                         (SCRIPTS / 'companion_java.init.gradle').read_text())
-        self.assertEqual((self.gradle_home / 'init.d' / 'companions.properties').read_text(),
+        self.assertEqual(workflow_steps.text(self.gradle_home / 'init.d' / 'companions.gradle'),
+                         workflow_steps.text(SCRIPTS / 'companion_java.init.gradle'))
+        self.assertEqual(workflow_steps.text(self.gradle_home / 'init.d' / 'companions.properties'),
                          companion_wire.java_properties(repository.as_posix(), 'io.github.skunkwerkx', 'hypercast',
                                                         '1.0.0', self.record['sha256']))
         self.assertFalse(self.calls.exists())
@@ -2263,7 +2257,7 @@ class CompanionJvmDotnetContainerTests(unittest.TestCase):
         self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
         self.assertIn(f'Java ({self.work}/java): io.github.skunkwerkx:hypercast:1.0.0 from {self.work}/.companions/m2',
                       result.stdout)
-        self.assertEqual(self.calls.read_text(), 'gradlew -q --console=plain companionOrigin\n')
+        self.assertEqual(workflow_steps.text(self.calls), 'gradlew -q --console=plain companionOrigin\n')
 
     def test_java_origin_registry_copy_is_rejected(self):
         self.host('java')
@@ -2327,13 +2321,13 @@ class CompanionJvmDotnetContainerTests(unittest.TestCase):
         packages = packages or self.packages
         folder = packages / 'hypercast' / '1.0.0'
         folder.mkdir(parents=True, exist_ok=True)
-        text = (SCRIPTS / 'fixtures' / 'origin' / 'csharp' / f'{metadata}.nupkg.metadata').read_text()
+        text = workflow_steps.text(SCRIPTS / 'fixtures' / 'origin' / 'csharp' / f'{metadata}.nupkg.metadata')
         (folder / '.nupkg.metadata').write_text(text.replace('@ROOT@', self.work.as_posix())
                                                 .replace('@CONTENT_HASH@', self.record['content_hash']))
         (folder / 'hypercast.1.0.0.nupkg').write_bytes(nupkg or (self.src / self.record['nupkg']).read_bytes())
         obj = self.work / 'csharp' / 'HyperTabular' / 'obj'
         obj.mkdir(parents=True, exist_ok=True)
-        text = assets or (SCRIPTS / 'fixtures' / 'origin' / 'csharp' / 'project.assets.json').read_text()
+        text = assets or workflow_steps.text(SCRIPTS / 'fixtures' / 'origin' / 'csharp' / 'project.assets.json')
         (obj / 'project.assets.json').write_text(text.replace('@NUGET_PACKAGES@', packages.as_posix() + '/')
                                                  .replace('@CONTENT_HASH@', self.record['content_hash']))
 
@@ -2348,7 +2342,7 @@ class CompanionJvmDotnetContainerTests(unittest.TestCase):
         self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
         feed = self.work / '.companions' / 'nuget'
         self.assertEqual((feed / 'HyperCast.1.0.0.nupkg').read_bytes(), (self.src / self.record['nupkg']).read_bytes())
-        self.assertEqual((self.work / 'nuget.config').read_text(),
+        self.assertEqual(workflow_steps.text(self.work / 'nuget.config'),
                          companion_wire._nuget_config_text(feed.as_posix(), 'HyperCast'))
 
     def test_csharp_origin_pinned_passes(self):
@@ -2359,7 +2353,7 @@ class CompanionJvmDotnetContainerTests(unittest.TestCase):
         result = self.csharp('origin', ' -r linux-musl-x64 -p:PublishAot=true')
         self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
         self.assertIn(f'HyperCast 1.0.0 from {self.work}/.companions/nuget at', result.stdout)
-        self.assertEqual(self.calls.read_text(), f'dotnet restore {self.work}/csharp/HyperTabular/HyperTabular.csproj '
+        self.assertEqual(workflow_steps.text(self.calls), f'dotnet restore {self.work}/csharp/HyperTabular/HyperTabular.csproj '
                                                  '-r linux-musl-x64 -p:PublishAot=true\n')
 
     def test_csharp_origin_registry_copy_is_rejected(self):
@@ -2410,7 +2404,7 @@ class CompanionJvmDotnetContainerTests(unittest.TestCase):
         self.host('csharp')
         self.csharp('wire')
         self.dotnet()
-        text = (SCRIPTS / 'fixtures' / 'origin' / 'csharp' / 'project.assets.json').read_text()
+        text = workflow_steps.text(SCRIPTS / 'fixtures' / 'origin' / 'csharp' / 'project.assets.json')
         text = text.replace('"sha512": "@CONTENT_HASH@"', '"sha512": "b3RoZXI="', 1)
         text = text.replace('  "libraries": {\n', '  "libraries": {\n    "Other/1.0.0": {\n      "sha512": '
                             '"@CONTENT_HASH@",\n      "type": "package"\n    },\n', 1)
@@ -2450,7 +2444,7 @@ class CompanionNpmContainerTests(unittest.TestCase):
         base = Path(self.tmp.name).resolve()
         self.src = npm_stage(checkout(base / 'src'), ADDON)
         source = self.src / '.companions' / 'hypercast' / 'typescript'
-        for name in json.loads((source / 'package.json').read_text())['files']:
+        for name in json.loads(workflow_steps.text(source / 'package.json'))['files']:
             if name != 'package.json':
                 (source / name).write_text(f'// {name}\n')
         consumer = self.src / 'typescript'
@@ -2489,7 +2483,7 @@ class CompanionNpmContainerTests(unittest.TestCase):
         result = self.npm('wire')
         self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
         tarball = self.work / '.companions' / 'hypercast-npm' / 'skunkwerkx-hypercast-1.0.0.tgz'
-        manifest = json.loads((self.dir / 'package.json').read_text())
+        manifest = json.loads(workflow_steps.text(self.dir / 'package.json'))
         self.assertEqual(manifest['devDependencies'][PACKAGE], f'file:{tarball}')
         self.assertIn(f'npm ({self.dir}): {PACKAGE} 1.0.0 from file:../.companions/hypercast-npm/', result.stdout)
         installed = self.npm_ci()
@@ -2506,7 +2500,7 @@ class CompanionNpmContainerTests(unittest.TestCase):
         result = self.npm('wire')
         self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
         self.assertIn(f'npm ({self.dir}): {PACKAGE} 1.0.0 from file:', result.stdout)
-        lock = (self.dir / 'bun.lock').read_text()
+        lock = workflow_steps.text(self.dir / 'bun.lock')
         self.assertIn(str(self.work / '.companions' / 'hypercast-npm' / 'skunkwerkx-hypercast-1.0.0.tgz'), lock)
         installed = subprocess.run([shutil.which('bun'), 'install', '--frozen-lockfile'], cwd=self.dir, env=self.environ,
                                    capture_output=True, text=True)
@@ -2542,9 +2536,9 @@ class CompanionNpmContainerTests(unittest.TestCase):
     def test_npm_registry_copy_and_tampered_addon_are_rejected(self):
         self.assertEqual(self.npm('wire').returncode, 0)
         lock_path = self.dir / 'package-lock.json'
-        lock = json.loads(lock_path.read_text())
+        lock = json.loads(workflow_steps.text(lock_path))
         good = dict(lock['packages'][f'node_modules/{PACKAGE}'])
-        registry = json.loads((WORKFLOWS.parent / 'scripts' / 'fixtures' / 'origin' / 'npm' / 'registry.json').read_text())
+        registry = json.loads(workflow_steps.text(WORKFLOWS.parent / 'scripts' / 'fixtures' / 'origin' / 'npm' / 'registry.json'))
         lock['packages'][f'node_modules/{PACKAGE}'] = registry
         lock_path.write_text(json.dumps(lock))
         result = self.npm('origin')
@@ -2565,7 +2559,7 @@ class CompanionNpmContainerTests(unittest.TestCase):
         from test_companion_wire import NPM_ENV
         sums = self.src / NPM_ENV['HYPERCAST_ARTIFACTS'] / 'SHA256SUMS'
         sums.write_text(''.join(('0' * 64 + line[64:]) if 'hypercast.darwin-arm64.node' in line else line
-                                for line in sums.read_text().splitlines(keepends=True)))
+                                for line in workflow_steps.text(sums).splitlines(keepends=True)))
         result = self.npm('wire')
         self.assertEqual(result.returncode, 1)
         self.assertIn(f"found {PACKAGE}'s hypercast.darwin-arm64.node with sha256 ", result.stdout)
@@ -2607,7 +2601,7 @@ class CompanionNpmContainerTests(unittest.TestCase):
         # No *_ARTIFACTS line: refused before anything is copied (an empty path would copy the
         # whole checkout into <work>).
         env = self.src / '.companions' / 'env'
-        full = env.read_text()
+        full = workflow_steps.text(env)
         env.write_text(''.join(line for line in full.splitlines(keepends=True) if '_ARTIFACTS=' not in line))
         result = self.npm('wire')
         self.assertEqual(result.returncode, 1)
@@ -2671,7 +2665,7 @@ class SwiftCWorkflowTests(unittest.TestCase):
         # pinned Alpine smoke handed companion_c an empty $RID).
         checked = 0
         for path in sorted(WORKFLOWS.glob('hyper-*.yml')):
-            for job_name, job in (yaml_lite.load(path.read_text()).get('jobs') or {}).items():
+            for job_name, job in (workflow_steps.workflow(path).get('jobs') or {}).items():
                 for step in job.get('steps') or []:
                     run, env = str(step.get('run') or ''), step.get('env') or {}
                     for args, script in re.findall(r"docker run ((?:[^'\n]|\\\n)*?)sh -c \\?\s*'([^']*)'", run):
@@ -2683,7 +2677,7 @@ class SwiftCWorkflowTests(unittest.TestCase):
         self.assertGreater(checked, 0)
 
     def steps(self, workflow, job_name):
-        return yaml_lite.load((WORKFLOWS / workflow).read_text())['jobs'][job_name]['steps']
+        return workflow_steps.workflow(WORKFLOWS / workflow)['jobs'][job_name]['steps']
 
     @staticmethod
     def index(steps, name):
@@ -2718,27 +2712,16 @@ class SwiftCWorkflowTests(unittest.TestCase):
         self.proof(steps, 'Build the root Swift manifest (the one consumers resolve)',
                    'The root manifest takes the pinned companion', self.ACTIVE, f'{swift} --dir . --installed')
         # The static suites run after the host's proofs, and prove again in their container.
-        first = min(i for i, s in enumerate(steps) if str(s.get('uses', '')).endswith('/swift-static-suite'))
-        self.assertLess(fetch, first)
-
-    def test_legacy_static_workflow_fetches_the_companions(self):
-        # hyper-test-swift-static.yml is no Hyper* board's, but a consumer calling it with a block
-        # would otherwise test the remote package: the suite's container helper fires only on the
-        # .companions/env the fetch writes.
-        import companion_map
-        steps = self.steps('hyper-test-swift-static.yml', 'test-swift-static')
-        fetch = next(i for i, s in enumerate(steps) if s.get('uses') == FETCH_USES)
-        leg = steps[fetch]['with']['leg']
-        self.assertEqual(leg, 'hyper-test-swift-static.yml:test-swift-static')
-        self.assertEqual(list(companion_map.ecosystems_for(companion_map.parse_leg(leg))), ['swift'])
-        forge = next(i for i, s in enumerate(steps) if (s.get('with') or {}).get('path') == '.hyperforge')
+        # Without the fetch the suite would test the remote package: its container helper fires
+        # only on the .companions/env the fetch writes. Two suites, the current Swift and the floor.
         suites = [i for i, s in enumerate(steps) if str(s.get('uses', '')).endswith('/swift-static-suite')]
         self.assertEqual(len(suites), 2)
+        forge = next(i for i, s in enumerate(steps) if (s.get('with') or {}).get('path') == '.hyperforge')
         self.assertLess(forge, fetch)
         self.assertLess(fetch, min(suites))
 
     def test_swift_static_suite_wires_and_proves_in_its_container(self):
-        text = (ACTIONS / 'swift-static-suite' / 'suite-swift-static.sh').read_text()
+        text = workflow_steps.text(ACTIONS / 'swift-static-suite' / 'suite-swift-static.sh')
         self.assertIn('/../../scripts" && pwd)/companion_container.sh', text)
         self.assertIn('-v "$companion_sh:/companion.sh:ro"', text)
         for before, after in (
@@ -2879,7 +2862,7 @@ class CompanionSwiftCContainerTests(unittest.TestCase):
         # The pin's Package.swift and swift/ only, never its .build or the rest of its checkout.
         self.assertFalse((self.pin / 'rust').exists())
         self.assertFalse((self.pin / 'swift' / '.build').exists())
-        calls = self.calls.read_text()
+        calls = workflow_steps.text(self.calls)
         for package in ('swift', 'swift/StaticSmokeTest'):
             self.assertIn(f'swift package show-dependencies --format json in {self.work}/{package}\n', calls)
         self.assertIn(f'Swift ({self.work}/swift): hypercast from {self.pin}', result.stdout)
@@ -2916,7 +2899,7 @@ class CompanionSwiftCContainerTests(unittest.TestCase):
         archive = f'{self.pin}/swift/HyperCastCore.artifactbundle/x86_64-unknown-linux-gnu/libhypercast.a'
         result = self.link(f'/usr/bin/swiftc -o a.out x.o {archive} -lc')
         self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
-        self.assertIn(f'swift build -v --build-tests in {self.work}/swift\n', self.calls.read_text())
+        self.assertIn(f'swift build -v --build-tests in {self.work}/swift\n', workflow_steps.text(self.calls))
         self.assertIn(f'Swift ({self.work}/swift): links {archive}', result.stdout)
 
     def test_swift_link_of_a_copy_of_the_pin_passes(self):
@@ -3014,7 +2997,7 @@ class CompanionSwiftCContainerTests(unittest.TestCase):
         # a `\` before the hash, so `sha512sum "$f" | cut -f1` gives `\<hash>` for such a path
         # (CI run 41570924946); a stream's name is `-`, never escaped. macOS's shasum, which the
         # shims here stand in with, doesn't escape, so only this pins it off Linux.
-        text = (SCRIPTS / 'companion_container.sh').read_text()
+        text = workflow_steps.text(SCRIPTS / 'companion_container.sh')
         hashed = re.findall(r'\$\((sha(?:256|512)sum[^|\n]*\|)', text)
         self.assertEqual(len(hashed), 5)
         for line in hashed:
@@ -3024,7 +3007,7 @@ class CompanionSwiftCContainerTests(unittest.TestCase):
     def test_c_cmake_probe_is_the_hosts(self):
         # One probe for both: the container's heredoc is companion_origin.py's _CMAKE_PROBE.
         import companion_origin
-        text = (SCRIPTS / 'companion_container.sh').read_text()
+        text = workflow_steps.text(SCRIPTS / 'companion_container.sh')
         body = text.split("<<'COMPANION_CMAKE_PROBE'\n", 1)[1].split('COMPANION_CMAKE_PROBE\n', 1)[0]
         self.assertEqual(body, companion_origin._CMAKE_PROBE)
 
@@ -3080,7 +3063,7 @@ class RWorkflowTests(unittest.TestCase):
              }
     JOBS = {'hyper-test-r.yml': 'test'}
     def steps(self, workflow):
-        return yaml_lite.load((WORKFLOWS / workflow).read_text())['jobs'][self.JOBS[workflow]]['steps']
+        return workflow_steps.workflow(WORKFLOWS / workflow)['jobs'][self.JOBS[workflow]]['steps']
 
     @staticmethod
     def index(steps, name):

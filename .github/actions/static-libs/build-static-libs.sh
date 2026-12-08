@@ -37,7 +37,7 @@
 # consumer's go/), so a Go build links no archive on any platform and needs no cgo.
 #
 # A .NET Android app on CoreCLR loads the shared library out of its APK instead, which
-# hyper-build-native.yml's build-native-android job builds with the NDK's linker; these
+# hyper-build-android.yml's build-native-android job builds with the NDK's linker; these
 # archives are for what links the core in: a C# Native AOT publish and a Swift package built
 # with the Swift SDK for Android. Like every other archive here they are compiled and never
 # linked, so they need no NDK.

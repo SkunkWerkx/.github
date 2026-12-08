@@ -6,8 +6,8 @@ name: HyperForge — test the Python binding
 # with its linters first when the caller says so. It never builds a second core: the bindings that
 # load the shared library download it, the ones that link the static archive download
 # `static-libs`, and the ones that compile their own extension from rust/ download nothing.
-# The steps are hyper-build-native.yml's, with that job's `!cancelled()` and shard guards
-# gone: here a red step is the binding's own, and the job stops on it.
+# No step carries a `!cancelled()` guard: a red step is the binding's own, and the job
+# stops on it.
 #
 # Python (PyO3): the extension built from the crate's `python` feature on every leg and
 # tested on the primary CPython and, rebuilt, on a free-threaded one; on Alpine as the
@@ -99,116 +99,18 @@ jobs:
           ref: ${{ job.workflow_sha }}
           path: .hyperforge
           persist-credentials: false
-      - uses: dtolnay/rust-toolchain@b725eda525362e7cf34af9a7243cac1e3f01a7ec # stable
-      # Before the fetch: the Python wiring installs the pinned wheel into this interpreter,
-      # named by its path (on Windows, python3 on PATH is not setup-python's).
-      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
-        id: py
+      # The leg's steps live in one action, which hyper-board.yml's legs run too (suite-python): the
+      # toolchain, the companion fetch, the lint when asked, then the build and the suite.
+      - name: The Python binding's steps
+        uses: ./.hyperforge/.github/actions/suite-python
         with:
-          python-version: ${{ inputs.python_version }}
-
-      # The pinned companion (companion-pins): nothing without a `companions` block in hyper.json,
-      # the release guard alone in a release dispatch, and otherwise, before the extension builds,
-      # the Cargo patch, and the requirement rewritten to the pin's version with the pinned wheel
-      # installed into the interpreter above, each proven. conftest.py then finds the companion
-      # installed and installs nothing.
-      - name: Fetch the companions
-        id: companions
-        uses: ./.hyperforge/.github/actions/fetch-companions
-        env:
-          HYPER_COMPANION_PYTHON: ${{ steps.py.outputs.python-path }}
-        with:
+          crate: ${{ inputs.crate }}
           leg: hyper-test-python.yml:test:${{ matrix.rid }}
-
-      - name: Install ruff
-        if: inputs.lint && matrix.rid == 'linux-x64'
-        run: pip install ruff==0.17.3
-
-      - name: ruff check
-        if: inputs.lint && matrix.rid == 'linux-x64'
-        working-directory: python
-        run: ruff check .
-
-      - name: ruff format --check
-        if: inputs.lint && matrix.rid == 'linux-x64'
-        working-directory: python
-        run: ruff format --check .
-
-      # The PyO3 extension is the crate's `python` feature, built here from rust/ (the only
-      # Python backend, and what every PyPI release ships), so it is proven on every PR.
-      - name: Build Python (PyO3) extension
-        working-directory: rust
-        run: cargo rustc --release --crate-type cdylib --features python
-
-      - name: Stage Python (PyO3) extension
-        run: |
-          case "${{ runner.os }}" in
-            macOS)   cp "rust/target/release/lib${{ inputs.crate }}.dylib" "python/src/${{ inputs.crate }}/_native.so" ;;
-            Linux)   cp "rust/target/release/lib${{ inputs.crate }}.so" "python/src/${{ inputs.crate }}/_native.so" ;;
-            Windows) cp "rust/target/release/${{ inputs.crate }}.dll" "python/src/${{ inputs.crate }}/_native.pyd" ;;
-          esac
-
-      - name: Test Python bindings
-        working-directory: python
-        env:
-          COMPANIONS: ${{ steps.companions.outputs.active }}
-        run: |
-          # mypy is what tests/test_typing.py checks a consumer file with; without it that
-          # test skips, and the package's `py.typed` claim goes unexercised.
-          pip install pytest mypy
-          # The pinned companion, proven again in the interpreter the suite runs on, after the
-          # last install: conftest.py would otherwise install the index's copy unseen.
-          if [[ "$COMPANIONS" == true ]]; then
-            python ../.hyperforge/.github/scripts/companion_origin.py python --root .. --python "$(python -c 'import sys; print(sys.executable)')"
-          fi
-          pytest
-
-      # The same suite on a free-threaded CPython, where threads run in parallel and a GIL
-      # assumption in the extension would show (the suite's threading tests are written for
-      # that), against the extension rebuilt for it: PYO3_PYTHON picks the interpreter, and
-      # with abi3t-py3XX enabled a free-threaded one builds abi3t. Then the GIL must still be
-      # off after the import. Off PATH, so every later step keeps the interpreter above. On a
-      # PR board linux-x64 alone carries it (what differs is the interpreter, not the
-      # platform); a release run keeps every leg.
-      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
-        id: ft-python
-        if: inputs.python_freethreaded_version != '' && (inputs.mode != 'pr' || matrix.rid == 'linux-x64')
-        with:
-          python-version: ${{ inputs.python_freethreaded_version }}
-          update-environment: false
-
-      - name: Test Python bindings — free-threaded
-        if: inputs.python_freethreaded_version != '' && (inputs.mode != 'pr' || matrix.rid == 'linux-x64')
-        env:
-          PY: ${{ steps.ft-python.outputs.python-path }}
-          PYO3_PYTHON: ${{ steps.ft-python.outputs.python-path }}
-          CRATE: ${{ inputs.crate }}
-          COMPANIONS: ${{ steps.companions.outputs.active }}
-        run: |
-          set -euo pipefail
-          (cd rust && cargo rustc --release --crate-type cdylib --features python)
-          case "${{ runner.os }}" in
-            macOS)   cp "rust/target/release/lib$CRATE.dylib" "python/src/$CRATE/_native.so" ;;
-            Linux)   cp "rust/target/release/lib$CRATE.so" "python/src/$CRATE/_native.so" ;;
-            Windows) cp "rust/target/release/$CRATE.dll" "python/src/$CRATE/_native.pyd" ;;
-          esac
-          # The pinned companion's wheel for this interpreter (abi3t), installed before the
-          # suite, which would otherwise install the consumer's requirement itself, and proven
-          # after the last install.
-          if [[ "$COMPANIONS" == true ]]; then
-            "$PY" .hyperforge/.github/scripts/companion_wire.py python --root . --python "$PY"
-          fi
-          cd python
-          "$PY" -m pip install --quiet pytest
-          if [[ "$COMPANIONS" == true ]]; then
-            "$PY" ../.hyperforge/.github/scripts/companion_origin.py python --root .. --python "$PY"
-          fi
-          "$PY" -m pytest
-          PYTHONPATH=src "$PY" -W error::RuntimeWarning -c "import sys, $CRATE; assert not sys._is_gil_enabled(), 'the GIL came back on'; print('$CRATE on', sys.version.split()[0], 'GIL', sys._is_gil_enabled())"
-
-      # No wheel is built in this job: maturin is its own compile step, and the extension
-      # staged and tested above is what this matrix is for. The wheels a release publishes
-      # are built, installed and attested by hyper-build-wheels.yml.
+          lint: ${{ inputs.lint }}
+          mode: ${{ inputs.mode }}
+          python_freethreaded_version: ${{ inputs.python_freethreaded_version }}
+          python_version: ${{ inputs.python_version }}
+          rid: ${{ matrix.rid }}
 
   test-musl:
     if: inputs.pyo3 && inputs.mode != 'pr'

@@ -6,8 +6,8 @@ name: HyperForge — test the Swift binding
 # with its linters first when the caller says so. It never builds a second core: the bindings that
 # load the shared library download it, the ones that link the static archive download
 # `static-libs`, and the ones that compile their own extension from rust/ download nothing.
-# The steps are hyper-build-native.yml's, with that job's `!cancelled()` and shard guards
-# gone: here a red step is the binding's own, and the job stops on it.
+# No step carries a `!cancelled()` guard: a red step is the binding's own, and the job
+# stops on it.
 #
 # Swift: the core linked in from the SwiftPM binary target on every leg, from the archives
 # hyper-build-static.yml uploaded; the root manifest built; Windows' pre-6.4 build system
@@ -105,175 +105,16 @@ jobs:
           name: static-libs
           path: .
 
-      # Linux and macOS take the image's Swift, held to swift_version (a substring of the
-      # banner: a patch release passes, the next minor does not, and the banner is printed
-      # either way). Windows has no Swift on the image, so setup-swift installs one there, with
-      # the tool cache kept between runs: setup-swift's own cache holds the installed toolchain
-      # (1.7 GB) and copies it file by file on a hit, 2m10s of a 3.1-minute step on win-x64
-      # (HyperUuid run 37710502986); caching the tool-cache directory lets it find the toolchain
-      # in place. The key names the toolchain directory setup-swift actually used.
-      - name: The image's Swift is the matrix's
-        if: runner.os != 'Windows'
-        env:
-          SWIFT_MINOR: ${{ inputs.swift_version }}
-        run: |
-          set -euo pipefail
-          swift --version 2>&1 | tee /dev/stderr | grep "Swift version ${SWIFT_MINOR}" >/dev/null \
-            || { echo "::error::the image's Swift is not ${SWIFT_MINOR}; move swift_version or the runner image"; exit 1; }
-
-      - name: Restore the installed Swift toolchain (Windows)
-        id: swift_toolcache
-        if: runner.os == 'Windows'
-        uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
-        with:
-          path: ${{ runner.tool_cache }}/swift-*
-          key: swift-toolcache-${{ runner.os }}-${{ runner.arch }}-${{ inputs.swift_version }}-
-          restore-keys: swift-toolcache-${{ runner.os }}-${{ runner.arch }}-${{ inputs.swift_version }}-
-
-      - uses: SwiftyLab/setup-swift@d60245579ea3836a3f2fa65ebbe1e8891d577c76 # v1.14.2
-        if: runner.os == 'Windows'
-        with:
-          swift-version: ${{ inputs.swift_version }}
-          cache-snapshot: false
-
-      - name: Key the installed Swift toolchain (Windows)
-        id: swift_toolcache_key
-        if: runner.os == 'Windows'
-        env:
-          WANT: ${{ inputs.swift_version }}
-        run: |
-          set -euo pipefail
-          tool_cache=$(cygpath -u "$RUNNER_TOOL_CACHE")
-          swift_bin=$(cygpath -u "$(command -v swift)")
-          used=${swift_bin#"$tool_cache"/}
-          used=${used%%/*}
-          case "$used" in
-            swift-*) ;;
-            *) echo "::error::swift ($swift_bin) is not under the tool cache ($tool_cache)"; exit 1 ;;
-          esac
-          # Any other swift-* directory is an older toolchain the restore brought back.
-          for dir in "$tool_cache"/swift-*; do
-            [ "$(basename "$dir")" = "$used" ] || rm -rf "$dir"
-          done
-          echo "key=swift-toolcache-$RUNNER_OS-$RUNNER_ARCH-$WANT-$used" >> "$GITHUB_OUTPUT"
-
-      - name: Save the installed Swift toolchain (Windows)
-        if: ${{ !cancelled() && steps.swift_toolcache_key.outcome == 'success' && steps.swift_toolcache.outputs.cache-matched-key != steps.swift_toolcache_key.outputs.key }}
-        uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
-        with:
-          path: ${{ runner.tool_cache }}/swift-*
-          key: ${{ steps.swift_toolcache_key.outputs.key }}
-
-      # After every leg's Swift (the fetch's own proof runs `swift package show-dependencies`).
-      - name: Fetch the companions
-        id: companions
-        uses: ./.hyperforge/.github/actions/fetch-companions
+      # The leg's steps live in one action, which hyper-board.yml's legs run too (suite-swift): the
+      # toolchain, the companion fetch, the lint when asked, then the build and the suite.
+      - name: The Swift binding's steps
+        uses: ./.hyperforge/.github/actions/suite-swift
         with:
           leg: hyper-test-swift.yml:test:${{ matrix.rid }}
-
-      # The portable macOS build, on the one leg every mode has: a pull request's only Swift leg.
-      # `missing_docs`, the only rule the repositories enable, is syntax-only.
-      - name: Install SwiftLint
-        if: inputs.lint && matrix.rid == 'osx-arm64'
-        run: |
-          set -euo pipefail
-          curl -sSfL -o swiftlint.zip "https://github.com/realm/SwiftLint/releases/download/0.65.1/portable_swiftlint.zip"
-          mkdir swiftlint_bin
-          unzip -q swiftlint.zip -d swiftlint_bin
-
-      - name: Lint
-        if: inputs.lint && matrix.rid == 'osx-arm64'
-        working-directory: swift
-        run: ../swiftlint_bin/swiftlint lint --strict Sources
-
-      # .swift-format: 4-space indent, 120 columns, every lint rule off, layout only. Named
-      # outright so it also covers the root Package.swift, which has no config beside it.
-      - name: swift format lint
-        if: inputs.lint && matrix.rid == 'osx-arm64'
-        working-directory: swift
-        run: >-
-          swift format lint --strict --recursive --configuration .swift-format
-          ../Package.swift Package.swift Sources Tests
-          StaticSmokeTest/Package.swift StaticSmokeTest/Sources
-          Benchmarks/Package.swift Benchmarks/Benchmarks
-
-      # A pinned companion: the package graph takes the pin by path, and a fresh verbose build
-      # links the archives extracted from its swift-release-assets, before each build below.
-      - name: The suite takes the pinned companion
-        if: steps.companions.outputs.active == 'true'
-        env:
-          FETCH_PYTHON: ${{ steps.companions.outputs.python }}
-        run: '"$FETCH_PYTHON" .hyperforge/.github/scripts/companion_origin.py swift --root . --dir swift --installed'
-
-      # The Swift binding links the core in on every platform, from its artifact bundle, which
-      # the static-libs download above filled with this commit's archives.
-      - name: Test Swift bindings, the core linked in
-        working-directory: swift
-        run: swift test
-
-      - name: The pre-6.4 build system's link takes the pinned companion
-        if: matrix.rid == 'win-x64' && steps.companions.outputs.active == 'true'
-        env:
-          FETCH_PYTHON: ${{ steps.companions.outputs.python }}
-        run: '"$FETCH_PYTHON" .hyperforge/.github/scripts/companion_origin.py swift --root . --dir swift --installed --build-system native'
-
-      # Swift 6.4 made Swift Build SwiftPM's default build system; consumers on 6.2 and 6.3
-      # still get the one before it, which links a binary target's archive differently: it
-      # copies the archive beside the products and links it by `-l` name, which on Windows
-      # means MSVC's `{crate}.lib` convention and a case-insensitive file system, where Swift
-      # Build passes the path. So Windows keeps a run on the old build system. x64 only,
-      # because a second Swift build on Windows costs minutes. When a future toolchain removes
-      # `--build-system native` (6.4 already warns), this step goes with it.
-      - name: Test Swift bindings — the pre-6.4 build system's link
-        if: ${{ inputs.mode != 'pr' && (matrix.rid == 'win-x64') }}
-        working-directory: swift
-        run: swift test --build-system native
-
-      - name: The root manifest takes the pinned companion
-        if: steps.companions.outputs.active == 'true'
-        env:
-          FETCH_PYTHON: ${{ steps.companions.outputs.python }}
-        run: '"$FETCH_PYTHON" .hyperforge/.github/scripts/companion_origin.py swift --root . --dir . --installed'
-
-      # The manifest a consumer's `.package(url:)` actually resolves is the one at the repo
-      # root, and `swift test` above runs swift/Package.swift, a different file that merely
-      # has to stay in step with it.
-      - name: Build the root Swift manifest (the one consumers resolve)
-        if: inputs.mode != 'pr'
-        run: swift build
-
-      # The static-link suite on the Linux legs, in Swift's own containers (the runner image
-      # has a Swift toolchain for neither the SDKs nor the floor version): on swift_version the
-      # smoke executable on glibc and through the static Linux SDK, then the whole suite and
-      # the smoke executable for WebAssembly, and that same wasm executable again in headless
-      # Chrome through a WASI shim (x64 only, where the image's Chrome is); on
-      # swift_floor_version the whole suite and the smoke executable on glibc, and the smoke
-      # executable on musl and WebAssembly. The two SDKs are 380 MB per Swift version and
-      # immutable once published, so the cache key is the versions and nothing else.
-      - uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
-        if: runner.os == 'Linux'
-        with:
-          path: ~/.cache/hyper-swift-sdk
-          key: swift-sdk-${{ runner.arch }}-${{ inputs.swift_version }}-${{ inputs.swift_floor_version }}
-
-      # The browser check installs its WASI shim on the host.
-      - uses: oven-sh/setup-bun@0c5077e51419868618aeaa5fe8019c62421857d6 # v2.2.0
-        if: matrix.rid == 'linux-x64'
-        with:
-          bun-version: latest
-
-      - name: Swift ${{ inputs.swift_version }} — glibc consumer, musl, WebAssembly and the browser
-        if: runner.os == 'Linux'
-        uses: ./.hyperforge/.github/actions/swift-static-suite
-        with:
+          lint: ${{ inputs.lint }}
+          mode: ${{ inputs.mode }}
           project: ${{ inputs.project }}
-          swift-version: ${{ inputs.swift_version }}
-          checks: smoke-glibc smoke-musl test-wasm smoke-wasm ${{ matrix.rid == 'linux-x64' && 'browser-wasm' || '' }}
+          rid: ${{ matrix.rid }}
+          swift_floor_version: ${{ inputs.swift_floor_version }}
+          swift_version: ${{ inputs.swift_version }}
 
-      - name: Swift ${{ inputs.swift_floor_version }} — the declared floor, on glibc, musl and WebAssembly
-        if: ${{ runner.os == 'Linux' && inputs.swift_floor_version != '' && inputs.swift_floor_version != inputs.swift_version }}
-        uses: ./.hyperforge/.github/actions/swift-static-suite
-        with:
-          project: ${{ inputs.project }}
-          swift-version: ${{ inputs.swift_floor_version }}
-          checks: test smoke-glibc smoke-musl smoke-wasm

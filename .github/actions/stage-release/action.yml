@@ -5,8 +5,8 @@ description: >
   and the release version written into the root Package.swift (swift_release.py stage), and
   that one file committed on master with the trailers tag-guard reads back (Release-Source-SHA,
   Release-CI-Run-ID, Release-Forge-SHA). Runs in a checkout of master with .hyperforge beside
-  it, after release-prepare; master must still be A. A consumer that commits a native tree stays
-  on hyper-stage-natives.yml. Deliberately a direct push, not a bot-opened PR: nobody reviews a
+  it, after release-prepare; master must still be A. The Forge stages nothing for a consumer that
+  commits a native tree. Deliberately a direct push, not a bot-opened PR: nobody reviews a
   checksum pair, and the guard holds B to its trailers.
 
 inputs:
@@ -36,7 +36,7 @@ runs:
         [[ "$SOURCE_SHA" =~ ^[0-9a-f]{40}$ ]] || { echo "::error::Expected a full preparation SHA"; exit 1; }
         eval "$(python3 "$FORGE_SCRIPTS/hyper_config.py" shell)"
         if [ "$SWIFT_REMOTE" != true ]; then
-          echo "::error::stage-release serves swift_remote consumers; others stage through hyper-stage-natives.yml"
+          echo "::error::stage-release serves swift_remote consumers; the Forge stages no committed native tree"
           exit 1
         fi
         git fetch origin master
@@ -50,7 +50,7 @@ runs:
         path: artifacts/swift-release-assets
 
     # --signer-repo is not optional: `--repo X` alone asserts the artifact's source repo and its
-    # signing workflow both live in X, and the signing step is in hyper-build-native.yml, here in
+    # signing workflow both live in X, and the signing step is in hyper-build-static.yml, here in
     # the Forge. The digests go into the commit body, beside the trailers.
     - name: Verify the zips' provenance, then write Package.swift
       shell: bash

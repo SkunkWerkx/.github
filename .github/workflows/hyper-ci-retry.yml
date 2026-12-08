@@ -1,0 +1,85 @@
+name: HyperForge — re-run a board the runners failed, once
+
+# A board's jobs can fail without running a step: GitHub cancels a job no hosted runner took
+# ("The job was not acquired by Runner of type hosted even after multiple attempts"; the
+# receipts are in ci_retry.py). No workflow can prevent that, and a second attempt usually
+# clears it, so a consumer calls this from a `workflow_run` workflow of its own (ci-retry.yml)
+# when its ci.yml completes red on its first attempt:
+#
+#   on:
+#     workflow_run:
+#       workflows: ["<ci.yml's name>"]
+#       types: [completed]
+#   jobs:
+#     retry:
+#       if: github.event.workflow_run.conclusion != 'success' && github.event.workflow_run.run_attempt == 1
+#       permissions: {actions: write, checks: read, contents: read}
+#       uses: SkunkWerkx/.github/.github/workflows/hyper-ci-retry.yml@master
+#       with:
+#         run_id: ${{ github.event.workflow_run.id }}
+#
+# ci_retry.py decides: only a first attempt, only when every job that broke carries the
+# runners' annotation and none an exit code or a timeout, and never once a job of the release
+# tail has done anything. Then the failed jobs alone are re-run, so the jobs that passed keep
+# the Forge revision they ran at. A real failure is left exactly as it is.
+#
+# What this cannot reach: GitHub raises no `workflow_run` for a run the GITHUB_TOKEN
+# dispatched, which is what hyper-prepare-release.yml's `purpose=release` dispatch is. That
+# run is re-run by hand (`gh run rerun <id> --failed`), and only before its tail starts.
+# Nor does it un-send the first attempt's notification: GitHub mails that when the attempt ends.
+#
+# Nothing of the consumer's is checked out, and nothing from the run that failed is executed:
+# the job reads the API and the Forge's own script.
+on:
+  workflow_call:
+    inputs:
+      run_id:
+        description: "The completed ci.yml run to judge (github.event.workflow_run.id)"
+        required: true
+        type: string
+
+jobs:
+  retry:
+    runs-on: ubuntu-26.04
+    timeout-minutes: 5
+    permissions:
+      actions: write
+      checks: read
+      contents: read
+    defaults:
+      run:
+        shell: bash
+    steps:
+      - name: Validate Forge workflow revision
+        env:
+          FORGE_WORKFLOW_SHA: ${{ job.workflow_sha }}
+        run: |
+          [[ "$FORGE_WORKFLOW_SHA" =~ ^[0-9a-f]{40}$ ]] || { echo "::error::Forge workflow revision must be a full immutable commit SHA"; exit 1; }
+
+      - name: Check out the executing Forge revision
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          repository: ${{ job.workflow_repository }}
+          ref: ${{ job.workflow_sha }}
+          path: .hyperforge
+          persist-credentials: false
+
+      - name: Did the runners fail this run
+        id: decide
+        env:
+          GH_TOKEN: ${{ github.token }}
+          RUN_ID: ${{ inputs.run_id }}
+        run: |
+          [[ "$RUN_ID" =~ ^[0-9]+$ ]] || { echo "::error::run_id must be a run's number, got '$RUN_ID'"; exit 1; }
+          python3 .hyperforge/.github/scripts/ci_retry.py --repo "$GITHUB_REPOSITORY" --run "$RUN_ID"
+
+      # Sent once: a failed request leaves the run red for a person, never a second request.
+      - name: Re-run the failed jobs
+        if: steps.decide.outputs.rerun == 'true'
+        env:
+          GH_TOKEN: ${{ github.token }}
+          RUN_ID: ${{ inputs.run_id }}
+          REASON: ${{ steps.decide.outputs.reason }}
+        run: |
+          echo "::notice::Re-running the failed jobs of run $RUN_ID: $REASON"
+          gh api --method POST "repos/$GITHUB_REPOSITORY/actions/runs/$RUN_ID/rerun-failed-jobs"

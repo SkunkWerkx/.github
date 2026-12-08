@@ -89,8 +89,8 @@ PLATFORMS = (
     ('win-x64', 'windows-latest', 'windows'),
 )
 MINOR = re.compile(r'^\d+\.\d+$')
-# The minors a release ships: hyper-build-native.yml's php_versions default and
-# hyper-pie-acceptance.yml's minors default (test_forge_producers holds all three equal), and what
+# The minors a release ships: hyper-build-php-extension.yml's php_versions default and
+# hyper-pie-acceptance.yml's minors default (test_forge_producers holds them equal), and what
 # the release inventory expects one zip per platform of.
 MINORS = ('8.3', '8.4', '8.5')
 # The Visual Studio each minor's php.net Windows build is compiled with, the `vsNN` PIE reads from
