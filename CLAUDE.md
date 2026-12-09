@@ -147,6 +147,26 @@ artifact name has one producer (two producers of `native-<rid>` fail the upload)
   step is found by its `- name:` wherever it lives; `test_workflow_steps.py` holds the rules
   that make that reading sound. Load a workflow in a test with `workflow_steps.workflow` or
   `.text`, never `yaml_lite.load` on its text: that sees one `uses:` where the steps were.
+- `hyper-build-php-extension.yml` is one job per platform, not per zip: its `build` job calls
+  `php-ext-leg` once per slot (`matrix.slots[N]`, from `php_ext_package.py jobs`), each slot
+  one PHP minor and thread safety set up over the last, with its own artifact, attestation
+  and `php-dist/<artifact>/`. The workflow has `php_ext_package.SLOTS` calls, since a step
+  cannot loop; a test holds the two equal. `workflow_steps` splices the first call's steps
+  (they read `matrix.slots[0].minor`) and leaves the later calls as the steps they are.
+  `php_ext_package.py matrix` still lists every build, one entry each: `companion_map` and
+  the inventory count zips, not jobs.
+- A board does not call the family job by job. `hyper-board.yml` is one job per platform (`leg` on
+  the five desktop RIDs, `leg-musl`, `leg-osx-x64`, and `go-big-endian`): the core, then Go, Java,
+  TypeScript, R, Python, C#, Swift and Ruby, then the RID's wheels. It is generated: never edit
+  it. Change the source job in `hyper-core.yml`, a `hyper-test-<binding>.yml` or
+  `hyper-build-wheels.yml` and run `python3 .github/scripts/board_gen.py --write`
+  (`test_hyper_board.py` fails on a stale file). `board_gen.py` holds the order, the timeouts and
+  the gating: a step runs unless the core or an earlier step of its own binding failed. A fetch
+  keeps its source's `leg`, so `companion_map.py` has no board entries. A consumer's `ci.yml`
+  gates `core` and every `test-<binding>` but PHP's to pull requests and calls `board` off one;
+  `hyper-build-wheels.yml` takes `native_wheels: false` there.
+- `hyper-pie-acceptance.yml` follows PHP: one `install` job per platform, calling `pie-install`
+  once per slot.
 - `hyper-test-c.yml` gains `smokes` and `lint` (both default true): the board passes false
   for both, since `hyper-core.yml` smokes each archive on the leg that built it and
   `hyper-core-checks.yml` lints the consumers; `pack` alone runs.
@@ -202,8 +222,8 @@ Drop that branch, with its tests, once every consumer's master and pin carry `bu
 
 ## Fail fast: the newest binding runs first
 
-The rule has no workflow to apply to at present: each binding is its own job. It applies to
-any job that runs several bindings in sequence. Order a toolchain's PATH edits with
+The rule applies to any job that runs several bindings in sequence, which is `hyper-board.yml`'s
+legs: `board_gen.py`'s `SOURCES` is the order. Order a toolchain's PATH edits with
 later steps in mind: setup-r keeps Rtools off PATH (`windows-path-include-rtools: false`) because
 on Windows its MSYS `usr/bin` would otherwise lead PATH for every later step, and GNU tar
 there broke setup-dotnet's extraction.

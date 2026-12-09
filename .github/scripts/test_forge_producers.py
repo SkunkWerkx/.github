@@ -60,9 +60,9 @@ class PieAcceptanceContracts(unittest.TestCase):
         # Homebrew refuses to load a formula from a third-party tap until `brew trust` names
         # it, and `brew info`'s refusal is on stderr: HyperUuid's 1.1.0 preparation fell back
         # to the tap's current-minor `php` on every 8.3 and 8.4 macOS leg.
-        tap = self.text.index('          brew tap shivammathur/php\n')
-        trust = self.text.index('          brew trust shivammathur/php\n')
-        probe = self.text.index('          formula="shivammathur/php/php@$MINOR$suffix"\n')
+        tap = self.text.index('        brew tap shivammathur/php\n')
+        trust = self.text.index('        brew trust shivammathur/php\n')
+        probe = self.text.index('        formula="shivammathur/php/php@$MINOR$suffix"\n')
         self.assertTrue(tap < trust < probe, (tap, trust, probe))
         # ... and the probe's refusal, if it ever comes back, is in the log, not /dev/null.
         self.assertIn('if ! brew info --formula "$formula" >/dev/null; then', self.text)
@@ -94,7 +94,7 @@ class PieAcceptanceContracts(unittest.TestCase):
 
     def test_every_platform_on_every_minor(self):
         run = next(s['run'] for s in self.workflow['jobs']['legs']['steps'] if s.get('id') == 'matrix')
-        self.assertIn('php_ext_package.py matrix --mode release --versions "$MINORS" --floor \'\'', run)
+        self.assertIn('php_ext_package.py jobs --mode release --versions "$MINORS" --floor \'\'', run)
         self.assertIn('^[0-9]+\\.[0-9]+\\.[0-9]+$', run)
         install = self.workflow['jobs']['install']
         self.assertEqual(install['strategy']['matrix'], '${{ fromJSON(needs.legs.outputs.matrix) }}')
@@ -192,8 +192,10 @@ class PieAcceptanceContracts(unittest.TestCase):
         # Both ways on every platform: setup-php's phpts, the tap's -zts formulae, and the
         # official php:<minor>-zts-alpine image on musl (Alpine packages no ZTS PHP).
         setup = next(step for step in self.steps if step.get('uses', '').startswith('shivammathur/setup-php'))
-        self.assertEqual(setup['env']['phpts'], '${{ matrix.ts }}')
-        self.assertEqual(self.workflow['jobs']['install']['env']['TS'], '${{ matrix.ts }}')
+        self.assertEqual(setup['env']['phpts'], '${{ matrix.slots[0].ts }}')
+        # A job is a platform; each slot writes its own MINOR and TS for the steps after it.
+        self.assertNotIn('TS', self.workflow['jobs']['install']['env'])
+        self.assertNotIn('MINOR', self.workflow['jobs']['install']['env'])
         self.assertIn("suffix=''; if [ \"$TS\" = zts ]; then suffix=-zts; fi", self.text)
         self.assertIn('formula=shivammathur/php/php$suffix', self.text)
         fetch = self.step("Fetch this leg's zip from the Release, and verify it")
@@ -202,7 +204,7 @@ class PieAcceptanceContracts(unittest.TestCase):
         self.assertIn('"php:$MINOR-zts-alpine"', alpine)
         self.assertIn('if [ "$TS" = zts ]; then', alpine)
         install = self.workflow['jobs']['install']
-        self.assertEqual(install['name'], "${{ matrix.rid }} PHP ${{ matrix.minor }} ${{ matrix.ts }}")
+        self.assertEqual(install['name'], '${{ matrix.rid }}')
         # The leg's PHP is checked to be what the leg names before PIE asks it for a name.
         check = self.step("The leg's PHP is its thread safety")
         self.assertIn('PHP_ZTS', check['run'])
@@ -245,9 +247,9 @@ class PhpExtensionContracts(unittest.TestCase):
         # Homebrew refuses to load a formula from a third-party tap until `brew trust` names
         # it, and `brew info`'s refusal is on stderr: HyperUuid's 1.1.0 preparation fell back
         # to the tap's current-minor `php` on every 8.3 and 8.4 macOS leg.
-        tap = self.text.index('          brew tap shivammathur/php\n')
-        trust = self.text.index('          brew trust shivammathur/php\n')
-        probe = self.text.index('          formula="shivammathur/php/php@$MINOR$suffix"\n')
+        tap = self.text.index('        brew tap shivammathur/php\n')
+        trust = self.text.index('        brew trust shivammathur/php\n')
+        probe = self.text.index('        formula="shivammathur/php/php@$MINOR$suffix"\n')
         self.assertTrue(tap < trust < probe, (tap, trust, probe))
         # ... and the probe's refusal, if it ever comes back, is in the log, not /dev/null.
         self.assertIn('if ! brew info --formula "$formula" >/dev/null; then', self.text)
@@ -273,18 +275,25 @@ class PhpExtensionContracts(unittest.TestCase):
         self.assertEqual(inputs['mode']['default'], 'release')
 
     def test_each_leg_builds_against_a_php_of_its_thread_safety(self):
-        self.assertEqual(self.jobs['build']['env']['TS'], '${{ matrix.ts }}')
-        self.assertEqual(self.jobs['build']['name'],
-                         "${{ matrix.rid }} PHP ${{ matrix.minor }} ${{ matrix.ts }}")
+        # A job is a platform; each of its slots writes its own MINOR and TS for the steps after it.
+        self.assertNotIn('TS', self.jobs['build']['env'])
+        self.assertNotIn('MINOR', self.jobs['build']['env'])
+        self.assertEqual(self.jobs['build']['name'], '${{ matrix.rid }}')
+        slot = next(step for step in self.steps if step.get('name') == 'This slot')
+        self.assertEqual(slot['env'], {'SLOT_MINOR': '${{ matrix.slots[0].minor }}', 'SLOT_TS': '${{ matrix.slots[0].ts }}',
+                                       'SLOT_ARTIFACT': '${{ matrix.slots[0].artifact }}'})
+        self.assertIn('echo "TS=$SLOT_TS"', slot['run'])
+        self.assertIn('echo "MINOR=$SLOT_MINOR"', slot['run'])
+        self.assertIn('rm -rf rust/target/php php-ext', slot['run'])
         setup = next(step for step in self.steps if step.get('uses', '').startswith('shivammathur/setup-php'))
-        self.assertEqual(setup['env']['phpts'], '${{ matrix.ts }}')
+        self.assertEqual(setup['env']['phpts'], '${{ matrix.slots[0].ts }}')
         self.assertIn("suffix=''; if [ \"$TS\" = zts ]; then suffix=-zts; fi", self.text)
         self.assertIn('formula=shivammathur/php/php$suffix', self.text)
         musl = self.step('Build, load-check, test and pack on Alpine')
-        self.assertTrue(musl['run'].rstrip("'").endswith('"$PIE_PHAR" php-dist "$TS"'), musl['run'])
+        self.assertTrue(musl['run'].rstrip("'").endswith('"$PIE_PHAR" "php-dist/$ARTIFACT" "$TS"'), musl['run'])
         fetch = self.step('Fetch the companions')
         self.assertEqual(fetch['with']['leg'],
-                         'hyper-build-php-extension.yml:build:${{ matrix.rid }}:minor=${{ matrix.minor }}:ts=${{ matrix.ts }}')
+                         'hyper-build-php-extension.yml:build:${{ matrix.rid }}:minor=${{ matrix.slots[0].minor }}:ts=${{ matrix.slots[0].ts }}')
         # A PHP of the other mode would build, load and pack a zip named for it under this leg's
         # artifact; the leg fails first, before the build.
         check = self.step("The leg's PHP is its thread safety")
@@ -313,7 +322,7 @@ class PhpExtensionContracts(unittest.TestCase):
         self.assertIn("^[0-9]+\\.[0-9]+\\.[0-9]+$", run)
         self.assertIn('release_tag=v$package_version', run)
         matrix = next(step['run'] for step in version['steps'] if step.get('id') == 'matrix')
-        self.assertIn('php_ext_package.py" matrix --mode "$MODE" --versions "$PHP_VERSIONS" --floor "$PHP_FLOOR_VERSION"', matrix)
+        self.assertIn('php_ext_package.py" jobs --mode "$MODE" --versions "$PHP_VERSIONS" --floor "$PHP_FLOOR_VERSION"', matrix)
         build = self.jobs['build']
         self.assertEqual(build['needs'], 'version')
         self.assertEqual(build['strategy']['matrix'], '${{ fromJSON(needs.version.outputs.matrix) }}')
@@ -364,7 +373,7 @@ class PhpExtensionContracts(unittest.TestCase):
         self.assertIn('tools/run-tests.php', test['run'])
         self.assertIn('export "${ENV_PREFIX}_PHP_EXTENSION=$EXTENSION"', test['run'])
         self.assertIn('if [ "$STUBS" = true ]; then export "${ENV_PREFIX}_CHECK_STUBS=1"; fi', test['run'])
-        self.assertEqual(test['env']['STUBS'], '${{ matrix.stubs }}')
+        self.assertEqual(test['env']['STUBS'], '${{ matrix.slots[0].stubs }}')
         self.assertEqual(self.jobs['build']['env']['ENV_PREFIX'], '${{ needs.version.outputs.env_prefix }}')
         musl = workflow_steps.text(self.MUSL)
         self.assertIn('php tools/run-tests.php', musl)
@@ -399,13 +408,14 @@ class PhpExtensionContracts(unittest.TestCase):
         upload = next(step for step in self.steps if str(step.get('uses', '')).startswith('actions/upload-artifact@'))
         # The literal name php_ext_package.artifact_name gives the leg: companion_map resolves
         # upload names by plain lookup, and NTS keeps the name existing pins carry.
-        self.assertEqual(upload['with']['name'], '${{ matrix.artifact }}')
-        self.assertEqual(upload['with']['path'], 'php-dist/*.zip')
+        self.assertEqual(upload['with']['name'], '${{ matrix.slots[0].artifact }}')
+        # Its own directory: a job packs a zip per slot, and each upload and attestation takes one.
+        self.assertEqual(upload['with']['path'], 'php-dist/${{ matrix.slots[0].artifact }}/*.zip')
         attest = next(step for step in self.steps if str(step.get('uses', '')).startswith('actions/attest-build-provenance@'))
         self.assertIn("inputs.attest_native && github.event.inputs.purpose == 'release'", attest['if'])
-        self.assertEqual(attest['with']['subject-path'], 'php-dist/*.zip')
+        self.assertEqual(attest['with']['subject-path'], 'php-dist/${{ matrix.slots[0].artifact }}/*.zip')
         glibc = self.step('glibc floor — nothing newer than GLIBC_2.34 is referenced')
-        self.assertEqual(glibc['if'], "${{ inputs.mode != 'pr' && (matrix.kind == 'glibc') }}")
+        self.assertEqual(glibc['if'], "inputs.mode != 'pr' && matrix.kind == 'glibc'")
 
     def test_pie_acceptance_runs_as_root_where_pie_would_refuse_to_prompt(self):
         # v1.1.0's replay: the six glibc legs died in PIE with "PIE needed to elevate privileges
@@ -449,7 +459,7 @@ class PhpExtensionContracts(unittest.TestCase):
         # hyper-core.yml's clippy lints every other feature set but can't build this one (PHP headers and
         # libclang); the stub leg has both.
         clippy = self.step('Clippy over the extension (the php feature)')
-        self.assertEqual(clippy['if'], "${{ inputs.mode != 'pr' && (matrix.stubs) }}")
+        self.assertEqual(clippy['if'], "inputs.mode != 'pr' && matrix.slots[0].stubs == 'true'")
         self.assertEqual(clippy['working-directory'], 'rust')
         self.assertEqual(clippy['run'], 'cargo clippy --features php -- -D warnings')
         toolchain = next(step for step in self.steps
@@ -540,10 +550,10 @@ class PhpCompanionContracts(unittest.TestCase):
         unix = self.step('Build the companion extensions')
         self.assertEqual(unix['working-directory'], 'rust')
         self.assertEqual(unix['run'], 'python3 "../$FORGE_SCRIPTS/php_ext_companions.py" --companions "$COMPANIONS" '
-                                      '--out ../php-ext --target-root "$RUNNER_TEMP" --env-file "$GITHUB_ENV"')
+                                      '--out ../php-ext --target-root "$RUNNER_TEMP/$ARTIFACT" --env-file "$GITHUB_ENV"')
         windows = self.step('Build the extension (Windows)')
         self.assertEqual(windows['working-directory'], 'rust')
-        self.assertIn('--companions $env:COMPANIONS --out ../php-ext --target-root $env:RUNNER_TEMP '
+        self.assertIn('--companions $env:COMPANIONS --out ../php-ext --target-root "$env:RUNNER_TEMP/$env:ARTIFACT" '
                       '--env-file $env:GITHUB_ENV\n  if ($LASTEXITCODE) { exit $LASTEXITCODE }', windows['run'])
         # The companion builds after the crate's own, in the step that holds the toolset and the
         # bootstrap variable: no second step carries it (the RUSTC_BOOTSTRAP contract above).

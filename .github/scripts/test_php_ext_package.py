@@ -328,13 +328,66 @@ class Matrix(unittest.TestCase):
         self.assertEqual(stubs, [('linux-x64', '8.5', 'nts')])
         self.assertEqual([leg for leg in self.legs('pr') if leg['stubs']], [])
 
+    def test_a_board_is_one_job_per_platform_and_every_build_is_a_slot(self):
+        jobs = php_ext_package.jobs('release', '8.3 8.4 8.5', '8.3')['include']
+        self.assertEqual([job['rid'] for job in jobs], [rid for rid, _os, _kind in php_ext_package.PLATFORMS])
+        legs = self.legs('release')
+        for job in jobs:
+            with self.subTest(rid=job['rid']):
+                own = [leg for leg in legs if leg['rid'] == job['rid']]
+                self.assertEqual((job['os'], job['kind']), (own[0]['os'], own[0]['kind']))
+                # Every build of the platform, none twice, oldest minor first and NTS before ZTS.
+                self.assertEqual([(slot['minor'], slot['ts']) for slot in job['slots']],
+                                 [(minor, ts) for minor in ('8.3', '8.4', '8.5') for ts in ('nts', 'zts')])
+                self.assertEqual([slot['artifact'] for slot in job['slots']], [leg['artifact'] for leg in own])
+                self.assertEqual(job['stubs'], any(leg['stubs'] for leg in own))
+                for slot in job['slots']:
+                    self.assertEqual('msvc_toolset' in slot, job['kind'] == 'windows')
+        self.assertEqual(sum(len(job['slots']) for job in jobs), 36)
+        self.assertEqual([job['rid'] for job in jobs if job['stubs']], ['linux-x64'])
+
+    def test_a_pull_request_is_one_job_with_one_slot(self):
+        jobs = php_ext_package.jobs('pr', '8.3 8.4 8.5', '8.3')['include']
+        self.assertEqual([(job['rid'], [(s['minor'], s['ts']) for s in job['slots']]) for job in jobs],
+                         [('linux-x64', [('8.5', 'zts')])])
+
+    def test_more_builds_than_the_workflow_has_slots_are_refused(self):
+        # Four minors fill the eight slots; a fifth would be dropped by a job without a word.
+        php_ext_package.jobs('release', '8.2 8.3 8.4 8.5', '')
+        with self.assertRaisesRegex(ValueError, 'would build 10 zips in one job'):
+            php_ext_package.jobs('release', '8.1 8.2 8.3 8.4 8.5', '')
+
+    def test_the_workflow_has_a_call_for_every_slot(self):
+        import workflow_steps
+        github = Path(php_ext_package.__file__).resolve().parents[1]
+        steps = workflow_steps.load(github / 'workflows' / 'hyper-build-php-extension.yml')['jobs']['build']['steps']
+        calls = [step for step in steps if str(step.get('uses', '')).endswith('/php-ext-leg')]
+        self.assertEqual(len(calls), php_ext_package.SLOTS)
+        declared = workflow_steps.action('php-ext-leg')['inputs']
+        for n, call in enumerate(calls):
+            with self.subTest(slot=n):
+                at = f'matrix.slots[{n}]'
+                self.assertEqual(call['name'], f'Slot {n + 1}')
+                # Skipped past the matrix's last slot; run though an earlier slot failed, once the
+                # job's own setup stood.
+                self.assertEqual(call['if'], f"${{{{ !cancelled() && steps.ready.outcome == 'success' && {at}.minor }}}}")
+                given = call['with']
+                self.assertEqual(given['leg'], 'hyper-build-php-extension.yml:build:${{ matrix.rid }}:'
+                                               f'minor=${{{{ {at}.minor }}}}:ts=${{{{ {at}.ts }}}}')
+                for key in php_ext_package.SLOT_KEYS:
+                    self.assertEqual(given[key], f'${{{{ {at}.{key} }}}}')
+                self.assertEqual(given['kind'], '${{ matrix.kind }}')
+                self.assertEqual(set(given), set(declared))
+        ready = next(i for i, step in enumerate(steps) if step.get('id') == 'ready')
+        self.assertEqual([i for i, step in enumerate(steps) if step in calls], list(range(ready + 1, len(steps))))
+
     def test_each_leg_names_its_runner_and_kind(self):
         kinds = {leg['rid']: (leg['os'], leg['kind']) for leg in self.legs('release')}
         self.assertEqual(kinds, {
             'linux-x64': ('ubuntu-26.04', 'glibc'), 'linux-arm64': ('ubuntu-26.04-arm', 'glibc'),
             'linux-musl-x64': ('ubuntu-26.04', 'musl'), 'linux-musl-arm64': ('ubuntu-26.04-arm', 'musl'),
-            'osx-arm64': ('macos-latest', 'macos'),
-            'win-x64': ('windows-latest', 'windows')})
+            'osx-arm64': ('xcode-27', 'macos'),
+            'win-x64': ('windows-2025-vs2026', 'windows')})
 
     def test_windows_legs_link_with_their_php_builds_toolset(self):
         # php.net's 8.3 is linked with 14.29, 8.4 and 8.5 with 14.44; PHP refuses a DLL whose

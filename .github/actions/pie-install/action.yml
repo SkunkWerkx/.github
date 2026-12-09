@@ -1,0 +1,167 @@
+name: "PIE acceptance: one install"
+description: "One slot of hyper-pie-acceptance.yml's install job: this platform's zip for one PHP minor and thread safety fetched from the Release and verified, that PHP set up over the last slot's, the package installed with PIE and checked from a fresh PHP. The job calls it once per zip its platform ships. Reads FORGE_SCRIPTS, RID, PACKAGE, EXTENSION, PACKAGE_VERSION, REPOSITORY, COMPANIONS and PIE_PHAR from the job's environment."
+inputs:
+  kind:
+    description: "How the platform gets its PHP: glibc, musl, macos or windows (php_ext_package.PLATFORMS)"
+    required: true
+  minor:
+    description: "The PHP minor, X.Y"
+    required: true
+  ts:
+    description: "The thread safety, nts or zts"
+    required: true
+runs:
+  using: composite
+  steps:
+    - name: This slot
+      shell: bash
+      env:
+        SLOT_MINOR: ${{ inputs.minor }}
+        SLOT_TS: ${{ inputs.ts }}
+      run: |
+        set -euo pipefail
+        echo "::notice::$RID PHP $SLOT_MINOR $SLOT_TS"
+        {
+          echo "MINOR=$SLOT_MINOR"
+          echo "TS=$SLOT_TS"
+        } >> "$GITHUB_ENV"
+
+    # This leg's zip, as the Release serves it: the name from php_ext_package.py's platform
+    # table, the release attestation over it (a real release only), and the sha256 of its one
+    # entry, which pie_acceptance.php holds the installed file to.
+    - name: Fetch this leg's zip from the Release, and verify it
+      shell: bash
+      env:
+        GH_TOKEN: ${{ github.token }}
+      run: |
+        set -euo pipefail
+        py=python3
+        if [ "$RUNNER_OS" = Windows ]; then py=python; fi
+        tag="v$PACKAGE_VERSION"
+        name=$("$py" "$FORGE_SCRIPTS/php_ext_package.py" asset --rid "$RID" --minor "$MINOR" --version "$tag" --extension "$EXTENSION" --ts "$TS" | tr -d '\r')
+        if [ -n "$REPOSITORY" ]; then
+          release_repo=$(printf '%s' "$REPOSITORY" | sed -E 's#^https://github\.com/##; s#\.git$##; s#/$##')
+        else
+          release_repo=$GITHUB_REPOSITORY
+        fi
+        if ! [[ "$release_repo" =~ ^[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+$ ]]; then
+          echo "::error::cannot read a GitHub owner/repo from repository '$REPOSITORY'"
+          exit 1
+        fi
+        dir=$RUNNER_TEMP/release-zip
+        if command -v cygpath >/dev/null; then dir=$(cygpath -m "$dir"); fi
+        mkdir -p "$dir"
+        gh release download "$tag" --repo "$release_repo" --pattern "$name" --dir "$dir"
+        zip="$dir/$name"
+        if [ -z "$REPOSITORY" ]; then
+          gh attestation verify "$zip" --repo "$release_repo" --source-ref "refs/tags/$tag" \
+            --predicate-type https://github.com/SkunkWerkx/.github/predicates/release/v1
+        else
+          echo "::notice::$release_repo is a rehearsal Release, with no release attestation: only the installed file's sha256 is checked"
+        fi
+        sha256=$("$py" -c 'import hashlib, sys, zipfile; names = zipfile.ZipFile(sys.argv[1]).namelist(); assert len(names) == 1, names; print(hashlib.sha256(zipfile.ZipFile(sys.argv[1]).read(names[0])).hexdigest())' "$zip" | tr -d '\r')
+        echo "$name: entry sha256 $sha256"
+        echo "ENTRY_SHA256=$sha256" >> "$GITHUB_ENV"
+
+    - uses: shivammathur/setup-php@eb7c497e18156a6bbabfef1d3a82760b9eda3962 # 2.40.0
+      if: inputs.kind == 'glibc' || inputs.kind == 'windows'
+      env:
+        phpts: ${{ inputs.ts }}
+      with:
+        php-version: ${{ inputs.minor }}
+        extensions: openssl, iconv, phar, zip
+        tools: none
+        coverage: none
+
+    - name: PHP from the shivammathur/php tap (macOS)
+      if: inputs.kind == 'macos'
+      shell: bash
+      env:
+        HOMEBREW_NO_INSTALL_CLEANUP: "1"
+      run: |
+        set -euo pipefail
+        brew tap shivammathur/php
+        # Homebrew loads a third-party tap's formulae only once the tap is trusted; without
+        # this, `brew info` below refuses every php@MINOR and the leg falls back to `php`.
+        brew trust shivammathur/php
+        # A ZTS leg takes each formula's -zts twin (php@8.4-zts, php-zts).
+        suffix=''; if [ "$TS" = zts ]; then suffix=-zts; fi
+        formula="shivammathur/php/php@$MINOR$suffix"
+        # An earlier slot's PHP: the newest minor's formulae (php, php-zts) are not keg-only and
+        # their links clash, so each slot unlinks what is there and runs its own by full path.
+        for installed in $(brew list --formula -1 | grep -E '^php(@[0-9.]+)?(-zts)?$' || true); do
+          brew unlink "$installed" >/dev/null 2>&1 || true
+        done
+        # The probe's stderr stays in the log: a refusal must be readable, not a silent fallback.
+        if ! brew info --formula "$formula" >/dev/null; then
+          formula=shivammathur/php/php$suffix
+          # The image's Homebrew core php shares the tap formula's name, and its links clash
+          # with php-zts's, which is not keg-only either.
+          brew uninstall --ignore-dependencies --force php >/dev/null 2>&1 || true
+        fi
+        brew install "$formula"
+        bin="$(brew --prefix "$formula")/bin"
+        got=$("$bin/php" -r 'echo PHP_MAJOR_VERSION, ".", PHP_MINOR_VERSION;')
+        if [ "$got" != "$MINOR" ]; then
+          echo "::error::$formula is PHP $got, not $MINOR"
+          exit 1
+        fi
+        "$bin/php" -v
+        echo "PIE_PHP=$bin/php" >> "$GITHUB_ENV"
+        echo "TARGET_PHP=$bin/php" >> "$GITHUB_ENV"
+
+    # PIE names the zip it downloads from the PHP it runs on: a leg handed the other mode would
+    # look for the other zip, and pass or fail on it. The musl containers check theirs below.
+    - name: The leg's PHP is its thread safety
+      if: inputs.kind != 'musl'
+      shell: bash
+      run: |
+        set -euo pipefail
+        target_php=${TARGET_PHP:-php}
+        got=$("$target_php" -r 'echo PHP_ZTS ? "zts" : "nts";')
+        [ "$got" = "$TS" ] || { echo "::error::the leg's PHP is $got, the leg wants $TS"; exit 1; }
+        got=$("$target_php" -r 'echo PHP_MAJOR_VERSION, ".", PHP_MINOR_VERSION;')
+        [ "$got" = "$MINOR" ] || { echo "::error::the leg's PHP is $got, the leg wants $MINOR: the slot before it left its PHP first on PATH"; exit 1; }
+        "$target_php" -v | head -1
+
+    - name: Install with PIE, then check from a fresh PHP
+      if: inputs.kind != 'musl'
+      shell: bash
+      # PIE's release lookup and Composer's vcs driver call the GitHub API; anonymously that is
+      # 60 requests an hour per runner IP. The job token, read-only here, lifts it. Never echoed.
+      env:
+        COMPOSER_AUTH: '{"github-oauth":{"github.com":"${{ github.token }}"}}'
+      run: |
+        set -euo pipefail
+        pie_php=${PIE_PHP:-php}
+        target_php=${TARGET_PHP:-php}
+        "$FORGE_SCRIPTS/pie_acceptance.sh" "$pie_php" "$target_php" "$PIE_PHAR" "$PACKAGE" "$EXTENSION" "$PACKAGE_VERSION" "$REPOSITORY" "$ENTRY_SHA256" "$COMPANIONS"
+
+    # NTS: a bare alpine image with Alpine's PHP of this minor and what PIE needs to run,
+    # nothing else, the image the build workflow's musl legs built against. ZTS: Alpine
+    # packages no ZTS PHP, so the official php:<minor>-zts-alpine image, as built and tested
+    # against (php_ext_musl.sh), plus unzip.
+    - name: Install with PIE, then check from a fresh PHP (Alpine)
+      if: inputs.kind == 'musl'
+      shell: bash
+      # PIE's release lookup and Composer's vcs driver call the GitHub API; anonymously that is
+      # 60 requests an hour per runner IP. The job token, read-only here, lifts it. Never echoed.
+      env:
+        COMPOSER_AUTH: '{"github-oauth":{"github.com":"${{ github.token }}"}}'
+      run: |
+        set -euo pipefail
+        if [ "$TS" = zts ]; then
+          image="php:$MINOR-zts-alpine" php=php packages=unzip
+        else
+          image=alpine:3.24 php="php${MINOR/./}"
+          packages="$php $php-openssl $php-iconv $php-phar unzip"
+        fi
+        docker run --rm \
+          -v "$GITHUB_WORKSPACE/$FORGE_SCRIPTS:/forge:ro" -v "$PIE_PHAR:/pie.phar:ro" \
+          -e PHP_BIN="$php" -e PACKAGES="$packages" -e TS -e PACKAGE -e EXTENSION -e PACKAGE_VERSION -e REPOSITORY -e ENTRY_SHA256 -e COMPANIONS -e COMPOSER_AUTH \
+          "$image" sh -euc '
+            apk add --no-cache $PACKAGES >/dev/null
+            got=$("$PHP_BIN" -r "echo PHP_ZTS ? \"zts\" : \"nts\";")
+            [ "$got" = "$TS" ] || { echo "::error::the leg'"'"'s PHP is $got, the leg wants $TS"; exit 1; }
+            sh /forge/pie_acceptance.sh "$PHP_BIN" "$PHP_BIN" /pie.phar "$PACKAGE" "$EXTENSION" "$PACKAGE_VERSION" "$REPOSITORY" "$ENTRY_SHA256" "$COMPANIONS"
+          '

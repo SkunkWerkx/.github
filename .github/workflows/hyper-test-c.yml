@@ -109,12 +109,12 @@ jobs:
           - { rid: linux-arm64, os: ubuntu-26.04-arm }
           - { rid: linux-musl-x64, os: ubuntu-26.04, alpine: true }
           - { rid: linux-musl-arm64, os: ubuntu-26.04-arm, alpine: true }
-          - { rid: osx-arm64, os: macos-latest }
+          - { rid: osx-arm64, os: xcode-27 }
           # No Intel macOS runner (hyper-core.yml's core-osx-x64 job has why): the x86_64 programs run
           # under Rosetta, as the osx-x64 Python and Ruby legs do.
-          - { rid: osx-x64, os: macos-latest, smoke_arch: x86_64 }
-          - { rid: win-x64, os: windows-latest }
-          - { rid: win-arm64, os: windows-11-arm }
+          - { rid: osx-x64, os: xcode-27, smoke_arch: x86_64 }
+          - { rid: win-x64, os: windows-2025-vs2026 }
+          - { rid: win-arm64, os: windows-11-vs2026-arm }
     runs-on: ${{ matrix.os }}
     defaults:
       run:
@@ -233,7 +233,7 @@ jobs:
   smoke-apple-mobile:
     needs: pack
     if: inputs.smokes
-    runs-on: macos-latest
+    runs-on: xcode-27
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
       - name: Validate Forge workflow revision

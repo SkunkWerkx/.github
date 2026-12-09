@@ -13,8 +13,8 @@ name: HyperForge — PIE installs the released PHP extension
 #   * workflow_dispatch, for the rehearsal before a first release: `repository` names a scratch
 #     repository (added as a `vcs` repository) whose Release carries the zips.
 #
-# One leg per platform, PHP minor and thread safety (NTS and ZTS), the legs php_ext_package.py
-# builds. Each starts with
+# One job per platform, and in it one slot (the pie-install action) per PHP minor and thread
+# safety (NTS and ZTS), the slots php_ext_package.py builds in. Each slot starts with its own
 # PHP and the pinned, attested PIE phar and nothing of the consumer's: no checkout, no build
 # tools. PIE installs `<package>:v<package_version>` (the tag, which is the version PIE looks the
 # Release up by), then a fresh `php` with no -d flags runs pie_acceptance.php: the extension is
@@ -164,8 +164,8 @@ jobs:
           path: .hyperforge
           persist-credentials: false
 
-      # Every platform on every minor: php_ext_package.py's release matrix, the legs that built
-      # the zips this installs.
+      # Every platform, each with every minor both ways in its slots: php_ext_package.py's jobs,
+      # the ones that built the zips this installs.
       - name: The legs
         id: matrix
         env:
@@ -177,25 +177,24 @@ jobs:
             echo "::error::package_version is '$PACKAGE_VERSION', not a bare X.Y.Z (PIE is asked for v<package_version>)"
             exit 1
           fi
-          matrix=$(python3 .hyperforge/.github/scripts/php_ext_package.py matrix --mode release --versions "$MINORS" --floor '')
+          matrix=$(python3 .hyperforge/.github/scripts/php_ext_package.py jobs --mode release --versions "$MINORS" --floor '')
           echo "matrix=$matrix" >> "$GITHUB_OUTPUT"
-          echo "$matrix" | jq -r '.include[] | "\(.rid) PHP \(.minor)"'
+          echo "$matrix" | jq -r '.include[] | .rid as $rid | .slots[] | "\($rid) PHP \(.minor) \(.ts)"'
 
   install:
     needs: [legs, companions]
-    name: ${{ matrix.rid }} PHP ${{ matrix.minor }} ${{ matrix.ts }}
+    name: ${{ matrix.rid }}
     strategy:
       fail-fast: false
       matrix: ${{ fromJSON(needs.legs.outputs.matrix) }}
     runs-on: ${{ matrix.os }}
+    timeout-minutes: 60
     permissions:
       contents: read
       attestations: read
     env:
       FORGE_SCRIPTS: .hyperforge/.github/scripts
       RID: ${{ matrix.rid }}
-      MINOR: ${{ matrix.minor }}
-      TS: ${{ matrix.ts }}
       PACKAGE: ${{ inputs.package }}
       EXTENSION: ${{ inputs.extension }}
       PACKAGE_VERSION: ${{ inputs.package_version }}
@@ -243,135 +242,74 @@ jobs:
           gh attestation verify "$phar" --owner php
           echo "PIE_PHAR=$phar" >> "$GITHUB_ENV"
 
-      # This leg's zip, as the Release serves it: the name from php_ext_package.py's platform
-      # table, the release attestation over it (a real release only), and the sha256 of its one
-      # entry, which pie_acceptance.php holds the installed file to.
-      - name: Fetch this leg's zip from the Release, and verify it
+      # Everything above is the job's, once; then one call per zip this platform ships, oldest
+      # minor first, NTS before ZTS (php_ext_package.py jobs), as the build workflow built them.
+      # A slot that fails does not stop the ones after it. As many calls as php_ext_package.SLOTS.
+      - name: The job is set up
+        id: ready
         shell: bash
-        env:
-          GH_TOKEN: ${{ github.token }}
-        run: |
-          set -euo pipefail
-          py=python3
-          if [ "$RUNNER_OS" = Windows ]; then py=python; fi
-          tag="v$PACKAGE_VERSION"
-          name=$("$py" "$FORGE_SCRIPTS/php_ext_package.py" asset --rid "$RID" --minor "$MINOR" --version "$tag" --extension "$EXTENSION" --ts "$TS" | tr -d '\r')
-          if [ -n "$REPOSITORY" ]; then
-            release_repo=$(printf '%s' "$REPOSITORY" | sed -E 's#^https://github\.com/##; s#\.git$##; s#/$##')
-          else
-            release_repo=$GITHUB_REPOSITORY
-          fi
-          if ! [[ "$release_repo" =~ ^[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+$ ]]; then
-            echo "::error::cannot read a GitHub owner/repo from repository '$REPOSITORY'"
-            exit 1
-          fi
-          dir=$RUNNER_TEMP/release-zip
-          if command -v cygpath >/dev/null; then dir=$(cygpath -m "$dir"); fi
-          mkdir -p "$dir"
-          gh release download "$tag" --repo "$release_repo" --pattern "$name" --dir "$dir"
-          zip="$dir/$name"
-          if [ -z "$REPOSITORY" ]; then
-            gh attestation verify "$zip" --repo "$release_repo" --source-ref "refs/tags/$tag" \
-              --predicate-type https://github.com/SkunkWerkx/.github/predicates/release/v1
-          else
-            echo "::notice::$release_repo is a rehearsal Release, with no release attestation: only the installed file's sha256 is checked"
-          fi
-          sha256=$("$py" -c 'import hashlib, sys, zipfile; names = zipfile.ZipFile(sys.argv[1]).namelist(); assert len(names) == 1, names; print(hashlib.sha256(zipfile.ZipFile(sys.argv[1]).read(names[0])).hexdigest())' "$zip" | tr -d '\r')
-          echo "$name: entry sha256 $sha256"
-          echo "ENTRY_SHA256=$sha256" >> "$GITHUB_ENV"
+        run: echo "$RID is ready for its slots"
 
-      - uses: shivammathur/setup-php@eb7c497e18156a6bbabfef1d3a82760b9eda3962 # 2.40.0
-        if: matrix.kind == 'glibc' || matrix.kind == 'windows'
-        env:
-          phpts: ${{ matrix.ts }}
+      - name: Slot 1
+        if: ${{ !cancelled() && steps.ready.outcome == 'success' && matrix.slots[0].minor }}
+        uses: ./.hyperforge/.github/actions/pie-install
         with:
-          php-version: ${{ matrix.minor }}
-          extensions: openssl, iconv, phar, zip
-          tools: none
-          coverage: none
+          kind: ${{ matrix.kind }}
+          minor: ${{ matrix.slots[0].minor }}
+          ts: ${{ matrix.slots[0].ts }}
 
-      - name: PHP from the shivammathur/php tap (macOS)
-        if: matrix.kind == 'macos'
-        shell: bash
-        env:
-          HOMEBREW_NO_INSTALL_CLEANUP: "1"
-        run: |
-          set -euo pipefail
-          brew tap shivammathur/php
-          # Homebrew loads a third-party tap's formulae only once the tap is trusted; without
-          # this, `brew info` below refuses every php@MINOR and the leg falls back to `php`.
-          brew trust shivammathur/php
-          # A ZTS leg takes each formula's -zts twin (php@8.4-zts, php-zts).
-          suffix=''; if [ "$TS" = zts ]; then suffix=-zts; fi
-          formula="shivammathur/php/php@$MINOR$suffix"
-          # The probe's stderr stays in the log: a refusal must be readable, not a silent fallback.
-          if ! brew info --formula "$formula" >/dev/null; then
-            formula=shivammathur/php/php$suffix
-            # The image's Homebrew core php shares the tap formula's name, and its links clash
-            # with php-zts's, which is not keg-only either.
-            brew uninstall --ignore-dependencies --force php >/dev/null 2>&1 || true
-          fi
-          brew install "$formula"
-          bin="$(brew --prefix "$formula")/bin"
-          got=$("$bin/php" -r 'echo PHP_MAJOR_VERSION, ".", PHP_MINOR_VERSION;')
-          if [ "$got" != "$MINOR" ]; then
-            echo "::error::$formula is PHP $got, not $MINOR"
-            exit 1
-          fi
-          "$bin/php" -v
-          echo "PIE_PHP=$bin/php" >> "$GITHUB_ENV"
-          echo "TARGET_PHP=$bin/php" >> "$GITHUB_ENV"
+      - name: Slot 2
+        if: ${{ !cancelled() && steps.ready.outcome == 'success' && matrix.slots[1].minor }}
+        uses: ./.hyperforge/.github/actions/pie-install
+        with:
+          kind: ${{ matrix.kind }}
+          minor: ${{ matrix.slots[1].minor }}
+          ts: ${{ matrix.slots[1].ts }}
 
-      # PIE names the zip it downloads from the PHP it runs on: a leg handed the other mode would
-      # look for the other zip, and pass or fail on it. The musl containers check theirs below.
-      - name: The leg's PHP is its thread safety
-        if: matrix.kind != 'musl'
-        shell: bash
-        run: |
-          set -euo pipefail
-          target_php=${TARGET_PHP:-php}
-          got=$("$target_php" -r 'echo PHP_ZTS ? "zts" : "nts";')
-          [ "$got" = "$TS" ] || { echo "::error::the leg's PHP is $got, the leg wants $TS"; exit 1; }
-          "$target_php" -v | head -1
+      - name: Slot 3
+        if: ${{ !cancelled() && steps.ready.outcome == 'success' && matrix.slots[2].minor }}
+        uses: ./.hyperforge/.github/actions/pie-install
+        with:
+          kind: ${{ matrix.kind }}
+          minor: ${{ matrix.slots[2].minor }}
+          ts: ${{ matrix.slots[2].ts }}
 
-      - name: Install with PIE, then check from a fresh PHP
-        if: matrix.kind != 'musl'
-        shell: bash
-        # PIE's release lookup and Composer's vcs driver call the GitHub API; anonymously that is
-        # 60 requests an hour per runner IP. The job token, read-only here, lifts it. Never echoed.
-        env:
-          COMPOSER_AUTH: '{"github-oauth":{"github.com":"${{ github.token }}"}}'
-        run: |
-          set -euo pipefail
-          pie_php=${PIE_PHP:-php}
-          target_php=${TARGET_PHP:-php}
-          "$FORGE_SCRIPTS/pie_acceptance.sh" "$pie_php" "$target_php" "$PIE_PHAR" "$PACKAGE" "$EXTENSION" "$PACKAGE_VERSION" "$REPOSITORY" "$ENTRY_SHA256" "$COMPANIONS"
+      - name: Slot 4
+        if: ${{ !cancelled() && steps.ready.outcome == 'success' && matrix.slots[3].minor }}
+        uses: ./.hyperforge/.github/actions/pie-install
+        with:
+          kind: ${{ matrix.kind }}
+          minor: ${{ matrix.slots[3].minor }}
+          ts: ${{ matrix.slots[3].ts }}
 
-      # NTS: a bare alpine image with Alpine's PHP of this minor and what PIE needs to run,
-      # nothing else, the image the build workflow's musl legs built against. ZTS: Alpine
-      # packages no ZTS PHP, so the official php:<minor>-zts-alpine image, as built and tested
-      # against (php_ext_musl.sh), plus unzip.
-      - name: Install with PIE, then check from a fresh PHP (Alpine)
-        if: matrix.kind == 'musl'
-        shell: bash
-        # PIE's release lookup and Composer's vcs driver call the GitHub API; anonymously that is
-        # 60 requests an hour per runner IP. The job token, read-only here, lifts it. Never echoed.
-        env:
-          COMPOSER_AUTH: '{"github-oauth":{"github.com":"${{ github.token }}"}}'
-        run: |
-          set -euo pipefail
-          if [ "$TS" = zts ]; then
-            image="php:$MINOR-zts-alpine" php=php packages=unzip
-          else
-            image=alpine:3.24 php="php${MINOR/./}"
-            packages="$php $php-openssl $php-iconv $php-phar unzip"
-          fi
-          docker run --rm \
-            -v "$GITHUB_WORKSPACE/$FORGE_SCRIPTS:/forge:ro" -v "$PIE_PHAR:/pie.phar:ro" \
-            -e PHP_BIN="$php" -e PACKAGES="$packages" -e TS -e PACKAGE -e EXTENSION -e PACKAGE_VERSION -e REPOSITORY -e ENTRY_SHA256 -e COMPANIONS -e COMPOSER_AUTH \
-            "$image" sh -euc '
-              apk add --no-cache $PACKAGES >/dev/null
-              got=$("$PHP_BIN" -r "echo PHP_ZTS ? \"zts\" : \"nts\";")
-              [ "$got" = "$TS" ] || { echo "::error::the leg'"'"'s PHP is $got, the leg wants $TS"; exit 1; }
-              sh /forge/pie_acceptance.sh "$PHP_BIN" "$PHP_BIN" /pie.phar "$PACKAGE" "$EXTENSION" "$PACKAGE_VERSION" "$REPOSITORY" "$ENTRY_SHA256" "$COMPANIONS"
-            '
+      - name: Slot 5
+        if: ${{ !cancelled() && steps.ready.outcome == 'success' && matrix.slots[4].minor }}
+        uses: ./.hyperforge/.github/actions/pie-install
+        with:
+          kind: ${{ matrix.kind }}
+          minor: ${{ matrix.slots[4].minor }}
+          ts: ${{ matrix.slots[4].ts }}
+
+      - name: Slot 6
+        if: ${{ !cancelled() && steps.ready.outcome == 'success' && matrix.slots[5].minor }}
+        uses: ./.hyperforge/.github/actions/pie-install
+        with:
+          kind: ${{ matrix.kind }}
+          minor: ${{ matrix.slots[5].minor }}
+          ts: ${{ matrix.slots[5].ts }}
+
+      - name: Slot 7
+        if: ${{ !cancelled() && steps.ready.outcome == 'success' && matrix.slots[6].minor }}
+        uses: ./.hyperforge/.github/actions/pie-install
+        with:
+          kind: ${{ matrix.kind }}
+          minor: ${{ matrix.slots[6].minor }}
+          ts: ${{ matrix.slots[6].ts }}
+
+      - name: Slot 8
+        if: ${{ !cancelled() && steps.ready.outcome == 'success' && matrix.slots[7].minor }}
+        uses: ./.hyperforge/.github/actions/pie-install
+        with:
+          kind: ${{ matrix.kind }}
+          minor: ${{ matrix.slots[7].minor }}
+          ts: ${{ matrix.slots[7].ts }}

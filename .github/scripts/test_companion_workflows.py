@@ -22,6 +22,15 @@ PHP = WORKFLOWS / 'hyper-build-php-extension.yml'
 PIE = WORKFLOWS / 'hyper-pie-acceptance.yml'
 COMPANIONS = WORKFLOWS / 'hyper-companions.yml'
 ACTIONS = WORKFLOWS.parent / 'actions'
+# hyper-board.yml is board_gen.py's copy of jobs these tests already read one by one, many to a job:
+# a rule about a job's one fetch or its one cache is held on the sources, and test_hyper_board
+# holds the copy to them.
+GENERATED = frozenset({'hyper-board.yml'})
+
+
+def written(pattern):
+    """The workflows written by hand, sorted."""
+    return sorted(path for path in WORKFLOWS.glob(pattern) if path.name not in GENERATED)
 SCRIPTS = WORKFLOWS.parent / 'scripts'
 PACKAGE = '@skunkwerkx/hypercast'
 REGISTRY_STEP = 'Build the companion extensions'
@@ -523,7 +532,8 @@ def job_steps(job):
     for step in job.get('steps') or []:
         yield step, None
         uses = str(step.get('uses', ''))
-        if uses.startswith(LOCAL_ACTION):
+        # Not a spliced action's later call (php-ext-leg's slots): its steps stand at the first.
+        if uses.startswith(LOCAL_ACTION) and not workflow_steps.spliced(step):
             action = workflow_steps.workflow(ACTIONS / uses[len(LOCAL_ACTION):] / 'action.yml')
             for inner in action['runs'].get('steps') or []:
                 yield inner, step
@@ -578,7 +588,7 @@ class ResolvedPythonTests(unittest.TestCase):
 
     def test_every_python3_on_a_windows_leg_is_the_fetchs(self):
         kept = set()
-        for path in sorted(WORKFLOWS.glob('*.yml')):
+        for path in written('*.yml'):
             for job_name, job in (workflow_steps.workflow(path).get('jobs') or {}).items():
                 if not windows_capable(job):
                     continue
@@ -737,8 +747,8 @@ class FetchStepTests(unittest.TestCase):
                 # matrix's PHP minor where the leg's artifacts need it.
                 given = fetch['with']['leg']
                 parsed = companion_map.parse_leg(given.replace('${{ matrix.rid }}', leg.rid or 'x')
-                                                 .replace('${{ matrix.minor }}', '8.4')
-                                                 .replace('${{ matrix.ts }}', 'zts')
+                                                 .replace('${{ matrix.minor }}', '8.4').replace('${{ matrix.slots[0].minor }}', '8.4')
+                                                 .replace('${{ matrix.ts }}', 'zts').replace('${{ matrix.slots[0].ts }}', 'zts')
                                                  .replace('${{ matrix.abi }}', '4.0'))
                 self.assertEqual((parsed.workflow, parsed.job), (workflow, job_name))
                 if 'rid' in str((job.get('strategy') or {}).get('matrix')) or 'matrix.rid' in str(job):
@@ -750,11 +760,11 @@ class FetchStepTests(unittest.TestCase):
                     self.assertEqual(parsed.rid, leg.rid, given)
                 # Likewise the matrix's PHP minor, where they are named by one.
                 if any('{minor}' in name for role in companion_map._roles(leg) for name in companion_map.ROLES[role][1]):
-                    self.assertIn(':minor=${{ matrix.minor }}', given)
+                    self.assertIn(':minor=${{ matrix.slots[0].minor }}', given)
                 # And its thread safety: without it a ZTS leg would stage the NTS build, which its
                 # PHP refuses at load.
                 if any('{ts}' in name for role in companion_map._roles(leg) for name in companion_map.ROLES[role][1]):
-                    self.assertIn(':ts=${{ matrix.ts }}', given)
+                    self.assertIn(':ts=${{ matrix.slots[0].ts }}', given)
                 # And the matrix's Ruby ABI where they are named by one and no rid (the ruby.wasm
                 # archive): without it the fetch would stage every minor's.
                 if any('{abi}' in name and '{rid}' not in name
@@ -791,7 +801,7 @@ class FetchStepTests(unittest.TestCase):
         BEFORE = ('. "$GITHUB_WORKSPACE/.hyperforge/.github/scripts/companion_container.sh"\n'
                   'companion_cargo "$GITHUB_WORKSPACE" "$GITHUB_WORKSPACE" "$GITHUB_WORKSPACE/rust"\n')
         found, sdists = 0, 0
-        for workflow in sorted(WORKFLOWS.glob('hyper-*.yml')):
+        for workflow in written('hyper-*.yml'):
             for job_name, job in (workflow_steps.workflow(workflow).get('jobs') or {}).items():
                 steps = job.get('steps') or []
                 if not any(s.get('uses') == FETCH_USES for s in steps):
@@ -1257,7 +1267,7 @@ class FetchStepTests(unittest.TestCase):
         # every job running one fetches first, or the helper never fires.
         helpers = ('/musl-native', '/ruby-magnus-musl')
         found = set()
-        for workflow in sorted(WORKFLOWS.glob('hyper-*.yml')):
+        for workflow in written('hyper-*.yml'):
             for job_name, job in (workflow_steps.workflow(workflow).get('jobs') or {}).items():
                 steps = job.get('steps') or []
                 for i, step in enumerate(steps):
@@ -1416,7 +1426,7 @@ class FetchStepTests(unittest.TestCase):
         # name, with why.
         builds = re.compile(r'\bdocker run\b|\bpodman run\b|\bin_image\b|/v/bin/pip" install')
         found, exempt = set(), set()
-        for workflow in sorted(WORKFLOWS.glob('*.yml')):
+        for workflow in written('*.yml'):
             for job_name, job in (workflow_steps.workflow(workflow).get('jobs') or {}).items():
                 for step in job.get('steps') or []:
                     run = str(step.get('run', ''))
@@ -1515,7 +1525,7 @@ class FetchStepTests(unittest.TestCase):
         for step in passes:
             self.assertEqual(step['env']['PYODIDE_SUITE_COMPANIONS'], '${{ inputs.companions_root }}')
         calls = 0
-        for path in sorted(WORKFLOWS.glob('*.yml')):
+        for path in written('*.yml'):
             for job_name, job in (workflow_steps.workflow(path).get('jobs') or {}).items():
                 steps = job.get('steps') or []
                 for step in steps:
@@ -1569,7 +1579,7 @@ def fetching_steps(local=True):
     """(workflow path, job, [(index, step, inputs)], fetch id, fetch index) for every job of every
     Forge workflow that fetches the companions. With `local`, a local action's steps follow its
     call, at the call's index, with the call's `with` as their `inputs`."""
-    for path in sorted(WORKFLOWS.glob('*.yml')):
+    for path in written('*.yml'):
         for job_name, job in (workflow_steps.workflow(path).get('jobs') or {}).items():
             steps = job.get('steps') or []
             fetches = [i for i, s in enumerate(steps) if s.get('uses') == FETCH_USES]
@@ -1579,7 +1589,8 @@ def fetching_steps(local=True):
             for i, step in enumerate(steps):
                 listed.append((i, step, {}))
                 uses = str(step.get('uses', ''))
-                if local and uses.startswith(LOCAL_ACTION) and uses != FETCH_USES:
+                # A spliced action's later call (php-ext-leg's slots): its steps stand at the first.
+                if local and uses.startswith(LOCAL_ACTION) and uses != FETCH_USES and not workflow_steps.spliced(step):
                     action = WORKFLOWS.parent / 'actions' / uses[len(LOCAL_ACTION):] / 'action.yml'
                     data = workflow_steps.workflow(action)
                     given = {k: str(v.get('default', '')) for k, v in (data.get('inputs') or {}).items()}
@@ -2664,7 +2675,7 @@ class SwiftCWorkflowTests(unittest.TestCase):
         # single-quoted script reads must be passed with `-e` (PR #11's review: hyper-core.yml's
         # pinned Alpine smoke handed companion_c an empty $RID).
         checked = 0
-        for path in sorted(WORKFLOWS.glob('hyper-*.yml')):
+        for path in written('hyper-*.yml'):
             for job_name, job in (workflow_steps.workflow(path).get('jobs') or {}).items():
                 for step in job.get('steps') or []:
                     run, env = str(step.get('run') or ''), step.get('env') or {}

@@ -13,6 +13,11 @@ wherever the action uses it, inside an `if:` too. What stays the action's is wha
 changes: a boolean input is a string there, so `inputs.lint` of the workflow is `inputs.lint ==
 'true'` of the action, and a test reads those words.
 
+`php-ext-leg` and `pie-install` are spliced too, though one job calls each once per zip its
+platform ships (a slot):
+the first call's steps stand where it is, in that slot's words (`matrix.slots[0].minor`), and
+each later call stays the one step it is, so a step is found once and a count is the job's.
+
 Every other local action (fetch-companions, musl-suite, static-libs) is one step of a job and
 stays one step here.
 """
@@ -28,12 +33,12 @@ ACTIONS = GITHUB / 'actions'
 LOCAL_ACTION = './.hyperforge/.github/actions/'
 # The actions that are a job's steps, moved: by prefix, and by name where the name was taken.
 SPLICED_PREFIX = 'suite-'
-SPLICED_NAMES = frozenset()
+SPLICED_NAMES = frozenset({'php-ext-leg', 'pie-install'})
 INPUT = re.compile(r'\$\{\{ inputs\.([\w-]+) \}\}')
 SPAN = re.compile(r'\$\{\{(.*?)\}\}', re.S)
 NAME = re.compile(r'(?<![\w.])inputs\.([\w-]+)')
 TRUTH = re.compile(r"(?<![\w.])((?:matrix|inputs)\.[\w-]+) (==|!=) 'true'")
-PATH = re.compile(r'\$\{\{ ((?:matrix|inputs)\.[\w-]+) \}\}')
+PATH = re.compile(r'\$\{\{ ((?:matrix|inputs|steps)\.[\w.\[\]-]+) \}\}')
 _cache = {}
 
 
@@ -116,13 +121,16 @@ def given_to(call, data, outer=None):
 
 def expand(steps, outer=None, chain=(), actions=ACTIONS, booleans=frozenset()):
     """(step, chain) for every step a job runs: `chain` is the spliced calls the step is inside,
-    outermost first, () for a step of the job's own. A spliced call is not itself yielded."""
+    outermost first, () for a step of the job's own. A spliced call is not itself yielded, but
+    for a second call of the same action in one list of steps, which is (php-ext-leg's slots)."""
+    seen = set()
     for step in steps or []:
         step = resolve(step, outer, booleans=booleans) if outer is not None else step
-        if not spliced(step):
+        if not spliced(step) or local_name(step) in seen:
             yield step, chain
             continue
         name = local_name(step)
+        seen.add(name)
         assert name not in [local_name(c) for c in chain], f'{name} calls itself'
         data = action(name, actions)
         yield from expand(data['runs'].get('steps') or [], given_to(step, data), chain + (step,), actions, booleans)

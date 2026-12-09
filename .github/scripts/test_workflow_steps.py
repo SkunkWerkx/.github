@@ -220,7 +220,7 @@ class SuiteActionRules(unittest.TestCase):
     def test_the_suites_are_the_ones_the_workflows_call(self):
         called = {ws.local_name(step) for _w, _d, _j, step, _a in calls()}
         self.assertEqual(sorted(called), ws.spliced_actions())
-        self.assertEqual(ws.spliced_actions(), [f'suite-{n}' for n in (
+        self.assertEqual(ws.spliced_actions(), ['php-ext-leg', 'pie-install'] + [f'suite-{n}' for n in (
             'core', 'csharp', 'go', 'java', 'python', 'r', 'ruby', 'swift', 'typescript')])
 
     def test_every_call_passes_what_the_suite_declares_and_nothing_else(self):
@@ -283,8 +283,13 @@ class SuiteActionRules(unittest.TestCase):
         for name in ws.spliced_actions():
             with self.subTest(action=name):
                 fetches = [s for s in ws.action(name)['runs']['steps'] if s.get('uses') == fetch]
+                if name == 'pie-install':
+                    self.assertEqual(fetches, [])  # installs a Release; resolves no companion source
+                    continue
                 self.assertEqual(len(fetches), 1)
                 self.assertEqual(fetches[0]['with']['leg'], '${{ inputs.leg }}')
+                if name == 'php-ext-leg':
+                    continue  # one caller, one ecosystem set: the leg's own
                 # The pass's ecosystems are the caller's; Go adds Rust on the leg that lints.
                 self.assertTrue(fetches[0]['with']['ecosystems'].rstrip(' }').endswith('inputs.ecosystems'))
 

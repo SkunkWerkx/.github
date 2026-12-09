@@ -1140,7 +1140,9 @@ def wire_php(root, env, environ=None):
     `<NAME>_PHP_EXTENSION` (the variable the consumer's suite loads, and the registry build's
     when no pin is set) and `COMPOSER_IGNORE_PLATFORM_REQ=ext-<name>`, since the consumer's
     manifests require the next release's version, through $GITHUB_ENV (printed without it).
-    A `<NAME>_PHP_EXTENSION` already naming another file is refused."""
+    A `<NAME>_PHP_EXTENSION` already naming another file is refused, unless that file is an
+    earlier pass's extraction: a job that builds several PHPs wires each in turn, and on Windows
+    the entry carries the minor and thread safety in its name, so each pass names its own."""
     environ = os.environ if environ is None else environ
     name, zips = pinned_files(root, env, 'php')
     if len(zips) != 1:
@@ -1150,10 +1152,12 @@ def wire_php(root, env, environ=None):
     entry, data = php_extension_entry(zip_path, name)
     target = php_extension_dir(root, name) / entry
     variable = f'{name.upper()}_PHP_EXTENSION'
-    if environ.get(variable) and Path(environ[variable]).resolve() != target.resolve():
+    if environ.get(variable) and Path(environ[variable]).resolve().parent != target.resolve().parent:
         raise ValueError(f'{variable} is already set to {environ[variable]}: the pinned {entry} and that build cannot '
                          f'both be the one loaded')
     target.parent.mkdir(parents=True, exist_ok=True)
+    for earlier in target.parent.iterdir():
+        earlier.unlink()
     target.write_bytes(data)
     lines = f'{variable}={target.as_posix()}\n{PHP_IGNORE}=ext-{name}\n'
     if environ.get('GITHUB_ENV'):

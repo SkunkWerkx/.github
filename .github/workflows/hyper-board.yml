@@ -1,0 +1,2760 @@
+name: "HyperForge — the board: every binding on a platform, one job per platform"
+
+# WRITTEN BY .github/scripts/board_gen.py from hyper-core.yml, the hyper-test-<binding>.yml
+# family and hyper-build-wheels.yml's build-wheels job: change those, then run
+#
+#     python3 .github/scripts/board_gen.py --write
+#
+# test_hyper_board.py fails while this file is not what the script prints. board_gen.py has
+# what the board is, which steps go where and what it changes in them; the steps themselves
+# are documented where they are written.
+on:
+  workflow_call:
+    inputs:
+      mode:
+        description: >
+          `release` (the default) builds, tests and attests every leg a release ships.
+          `pr` keeps every leg but osx-x64 (release only) and drops the attestations: a
+          release packs and stages bytes from its own release-mode run, never a PR's, so a
+          `pr`-mode run has nothing that will ever ship and nothing to sign.
+        required: false
+        type: string
+        default: release
+      project:
+        description: "PascalCase project name (Swift target, e.g. HyperCast)"
+        required: true
+        type: string
+      crate:
+        description: "Lowercase core name (lib{crate}.so / {crate}.dll — the one crate every leg builds)"
+        required: true
+        type: string
+      osx_x64:
+        description: >
+          Also cross-build the core for osx-x64 on the Apple silicon runner, run the crate's
+          own suite on it under Rosetta, and upload and attest it as `native-osx-x64`. There
+          is no Intel macOS leg; the core-osx-x64 job has the sunset. Release mode only.
+        required: false
+        type: boolean
+        default: true
+      musl:
+        description: >
+          Also build the core for linux-musl-x64 and linux-musl-arm64 inside Alpine
+          containers, and upload and attest each as `native-{rid}` like the other five.
+        required: false
+        type: boolean
+        default: true
+      static_libs:
+        description: >
+          Build each leg's own static archive through the static-libs composite (never
+          uploaded: hyper-build-static.yml is the producer of `static-libs`). The C smoke
+          needs it, since the archive carries both libraries.
+        required: false
+        type: boolean
+        default: true
+      lint:
+        description: >
+          On a pull request that moved the core or .github/: rustfmt and clippy, actionlint and the C
+          lint, on the one leg, ahead of the build. What reached master has been linted, so nothing
+          else asks for it.
+        required: false
+        type: boolean
+        default: false
+      extra_features:
+        description: "A feature set clippy also runs with (HyperTabular: async); empty for none"
+        required: false
+        type: string
+        default: ""
+      no_std_rustflags:
+        description: "RUSTFLAGS bare-metal clippy needs (HyperUuid: --cfg getrandom_backend=\"custom\"); empty for none"
+        required: false
+        type: string
+        default: ""
+      clippy_targets:
+        description: "Extra targets clippy runs the core for, comma-separated (HyperUuid: aarch64-linux-android); empty for none"
+        required: false
+        type: string
+        default: ""
+      c_lint:
+        description: "clang-format over the C and C++ smoke consumers and the hand-written C++ header, and shellcheck over c/smoke/, under `lint`"
+        required: false
+        type: boolean
+        default: true
+      attest_native:
+        description: >
+          Emit a signed SLSA build-provenance attestation for each leg's native library.
+          A purpose=release dispatch only; the caller must hold id-token and attestations write.
+        required: false
+        type: boolean
+        default: true
+      c_smoke:
+        description: >
+          Assemble this leg's C archive and build the consumer's c/smoke/ programs against
+          it. Needs `static_libs`; off for a consumer without c/ (hyper.json's `c_assets`).
+        required: false
+        type: boolean
+        default: true
+      linters:
+        description: "What this run lints ahead of the suite, on its linux-x64 leg: 'none'; 'core', the regeneration proof alone (a core change without a go/ change); 'fast', adding gofmt, go vet and revive (a go/ change); 'sweep', off a pull request, the proof with the cross-compile sweep and the race run and no linter"
+        required: false
+        type: string
+        default: "none"
+      go_version_file:
+        description: "The go.mod setup-go reads the toolchain from; its `go` line also names the Alpine image"
+        required: false
+        type: string
+        default: go/go.mod
+      java:
+        description: "Run the Java binding's suite, on every leg and on Alpine"
+        required: false
+        type: boolean
+        default: true
+      java_jni:
+        description: "The Java binding is a JNI base on the floor JDK plus an FFM tree: build java/jni beside the core on every leg (osx-x64 cross-built, both musl RIDs in Alpine), place both libraries under java_resources_dir, run `gradlew test testFloor checkSuiteParity javadoc` (on Alpine, the same without javadoc plus the smoke program), and upload and attest each shim as `jni-{rid}`. Replaces the FFM-only Java steps; needs jdk_floor_version."
+        required: false
+        type: boolean
+        default: false
+      jdk_version:
+        description: "JDK major version — Temurin on every leg except win-arm64, which takes Microsoft's build"
+        required: false
+        type: string
+        default: "25"
+      jdk_floor_version:
+        description: "The Temurin major of the Java binding's floor (java_jni): the suite runs on it a second time (testFloor), on every leg and on Alpine. Empty with java_jni on is a failed run, not a skipped floor."
+        required: false
+        type: string
+        default: ""
+      java_resources_dir:
+        description: "If set, place the native lib at {dir}/{rid}/ before gradlew test (repos whose Gradle stages from rust/target/release leave this empty)"
+        required: false
+        type: string
+        default: ""
+      node:
+        description: "Build the TypeScript binding's napi-rs addon on every leg (osx-x64 cross-built, both musl RIDs in Alpine), run its suite on Node and on Bun, and upload and attest each addon as `node-{rid}`"
+        required: false
+        type: boolean
+        default: true
+      node_version:
+        description: "Primary Node.js major — the current release. Every leg builds and tests the addon on it."
+        required: false
+        type: string
+        default: "26"
+      node_floor_versions:
+        description: "Older Node.js majors the package's `engines` admits, space-separated — the musl job runs the suite on each as well as on node_version. Empty skips the floor runs."
+        required: false
+        type: string
+        default: "22 24"
+      bun_version:
+        description: "The Bun setup-bun installs for the TypeScript legs' install, scripts and Bun run"
+        required: false
+        type: string
+        default: "latest"
+      r:
+        description: "R CMD check --as-cran the R package on every leg but win-arm64, and on r_floor_version on linux-x64"
+        required: false
+        type: boolean
+        default: true
+      r_version:
+        description: "The R setup-r installs for R CMD check on every leg (`release` is the current one)"
+        required: false
+        type: string
+        default: "release"
+      r_floor_version:
+        description: "An older R checked a second time, on linux-x64 in release mode (`oldrel` is the previous minor). Empty skips it."
+        required: false
+        type: string
+        default: "oldrel"
+      pyo3:
+        description: "Build and test the Python PyO3 extension backend (every leg — Windows needs only the MSVC linker plus CPython's bundled import library)"
+        required: false
+        type: boolean
+        default: true
+      python_version:
+        description: "The CPython the suite runs on, and the Alpine image tag"
+        required: false
+        type: string
+        default: "3.14"
+      python_freethreaded_version:
+        description: "Free-threaded CPython the PyO3 suite runs on a second time, against the extension rebuilt for it: the abi3t floor the crate's PyO3 `abi3t-py3XX` feature names, with a `t`. Empty skips it."
+        required: false
+        type: string
+        default: "3.15t"
+      python_floor_version:
+        description: "Oldest Python the package declares (requires-python, and the abi3 floor) — the musl job runs the suite on it as well as on python_version. Empty skips the floor run."
+        required: false
+        type: string
+        default: "3.11"
+      csharp:
+        description: "Run the C# binding's suite, its Native AOT publish, and its Alpine run"
+        required: false
+        type: boolean
+        default: true
+      csharp_test_project:
+        description: "Path to the C# test csproj"
+        required: true
+        type: string
+      csharp_runtimes_dir:
+        description: "If set, place the native lib at {dir}/{rid}/native/ before dotnet test (repos whose csproj stages from rust/target/release leave this empty)"
+        required: false
+        type: string
+        default: ""
+      csharp_aot_project:
+        description: >
+          If set, Native-AOT-publish this project on every leg and fail the run on any
+          ILxxxx/AOTxxxx trim warning, then execute the published binary and require exit 0.
+          The publish log uploads as aot-report-{rid}. Assumes the project's assembly name matches
+          its .csproj filename.
+        required: false
+        type: string
+        default: ""
+      csharp_aot_frameworks:
+        description: >
+          Space-separated target frameworks (e.g. "net10.0 net11.0") to Native-AOT-publish
+          csharp_aot_project for, one `-f` publish and one run each, into aot-out/<tfm>/. Empty
+          keeps the single publish into aot-out/.
+        required: false
+        type: string
+        default: ""
+      csharp_extra_runtime:
+        description: >
+          A .NET runtime channel (e.g. "10.0") to install beside global.json's SDK, and to copy
+          into the Alpine suite, for the older target frameworks of a multi-targeted test project.
+          Empty installs nothing extra.
+        required: false
+        type: string
+        default: ""
+      swift:
+        description: "Run the Swift binding's suite on every leg, and the static-link suite on the Linux legs"
+        required: false
+        type: boolean
+        default: true
+      swift_version:
+        description: "Current Swift toolchain: the image's on Linux and macOS, setup-swift's on Windows, and the static suite's containers"
+        required: false
+        type: string
+        default: "6.4"
+      swift_floor_version:
+        description: "Declared Swift floor, for the static suite; empty skips it"
+        required: false
+        type: string
+        default: "6.2"
+      ruby:
+        description: "Run the Ruby binding's suite (Fiddle, and Magnus where `magnus` is on) on every leg and on Alpine"
+        required: false
+        type: boolean
+        default: true
+      magnus:
+        description: "Build and test the Ruby Magnus extension backend (every leg, and both musl RIDs)"
+        required: false
+        type: boolean
+        default: true
+      pure_env:
+        description: "Env var that forces the zero-compile fallback backend (e.g. HYPERCAST_PURE)"
+        required: true
+        type: string
+      ruby_version:
+        description: "Primary Ruby — the current release. The ABI every Magnus artifact and the Fiddle suite run against."
+        required: false
+        type: string
+        default: "4.0"
+      ruby_compat_version:
+        description: "A second, older Ruby minor to ALSO build and test the Magnus extension against, so a caller can ship a fat platform gem covering two ABIs. Empty means one ABI only. Release mode only."
+        required: false
+        type: string
+        default: ""
+      ruby_floor_version:
+        description: "Oldest Ruby the gemspec declares — the musl job runs the Fiddle suite on it as well as on ruby_version. Empty skips the floor run."
+        required: false
+        type: string
+        default: "3.3"
+      wheels_python_freethreaded_version:
+        description: >
+          A free-threaded CPython older than the abi3t floor, which has no stable ABI and so
+          would get a version-specific wheel of its own (cp314-cp314t), installed and called
+          on it. Empty, the default, builds none: that wheel serves one interpreter version,
+          and the consumers dropped it in 2026-10.
+        required: false
+        type: string
+        default: ""
+      python_abi3t_version:
+        description: >
+          The CPython that builds the abi3t wheel: the floor the crate's PyO3 `abi3t-py3XX`
+          feature names. The wheel is installed and called on it and on its free-threaded
+          build.
+        required: false
+        type: string
+        default: "3.15"
+      attest:
+        description: >
+          Emit a signed SLSA build-provenance attestation for each wheel, verifiable with
+          `gh attestation verify <wheel> --repo <caller> --signer-repo SkunkWerkx/.github`.
+          Runs in `release` mode only, and skips a fork's pull request, whose token cannot
+          sign.
+        required: false
+        type: boolean
+        default: true
+      native_wheels:
+        description: "Build the eight native wheels here (the build-wheels job). False where hyper-board.yml's legs build them, each on the leg that built its core: the sdist and Pyodide jobs still run"
+        type: boolean
+        default: true
+
+jobs:
+  leg:
+    name: ${{ matrix.rid }}
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - rid: "linux-x64"
+            os: "ubuntu-26.04"
+            lib_name: "${{ format('lib{0}.so', inputs.crate) }}"
+            target: "x86_64-unknown-linux-gnu"
+            manylinux: "2_28"
+            static_targets: "x86_64-unknown-linux-gnu"
+            jni_lib_name: "${{ format('lib{0}_jni.so', inputs.crate) }}"
+            jdk_distribution: "temurin"
+            python_arch: ""
+          - rid: "linux-arm64"
+            os: "ubuntu-26.04-arm"
+            lib_name: "${{ format('lib{0}.so', inputs.crate) }}"
+            target: "aarch64-unknown-linux-gnu"
+            manylinux: "2_28"
+            static_targets: "aarch64-unknown-linux-gnu"
+            jni_lib_name: "${{ format('lib{0}_jni.so', inputs.crate) }}"
+            jdk_distribution: "temurin"
+            python_arch: ""
+          - rid: "osx-arm64"
+            os: "xcode-27"
+            lib_name: "${{ format('lib{0}.dylib', inputs.crate) }}"
+            target: "aarch64-apple-darwin"
+            manylinux: ""
+            static_targets: "aarch64-apple-darwin"
+            jni_lib_name: "${{ format('lib{0}_jni.dylib', inputs.crate) }}"
+            jdk_distribution: "temurin"
+            python_arch: ""
+          - rid: "win-x64"
+            os: "windows-2025-vs2026"
+            lib_name: "${{ format('{0}.dll', inputs.crate) }}"
+            target: "x86_64-pc-windows-msvc"
+            manylinux: ""
+            static_targets: "x86_64-pc-windows-msvc"
+            jni_lib_name: "${{ format('{0}_jni.dll', inputs.crate) }}"
+            jdk_distribution: "temurin"
+            python_arch: ""
+          - rid: "win-arm64"
+            os: "windows-11-vs2026-arm"
+            lib_name: "${{ format('{0}.dll', inputs.crate) }}"
+            target: "aarch64-pc-windows-msvc"
+            manylinux: ""
+            static_targets: "aarch64-pc-windows-msvc"
+            jni_lib_name: "${{ format('{0}_jni.dll', inputs.crate) }}"
+            jdk_distribution: "microsoft"
+            python_arch: ""
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 150
+    defaults:
+      run:
+        shell: bash
+    steps:
+      # ---- hyper-core.yml: core ----
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+
+
+      - name: Validate Forge workflow revision
+        env:
+          FORGE_WORKFLOW_SHA: ${{ job.workflow_sha }}
+        run: |
+          [[ "$FORGE_WORKFLOW_SHA" =~ ^[0-9a-f]{40}$ ]] || { echo "::error::Forge workflow revision must be a full immutable commit SHA"; exit 1; }
+
+
+      - name: Check out the executing Forge revision
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          repository: ${{ job.workflow_repository }}
+          ref: ${{ job.workflow_sha }}
+          path: .hyperforge
+          persist-credentials: false
+
+
+      # The leg's steps live in one action, which hyper-board.yml's legs run too (suite-core): the
+      # toolchain, the companion fetch, the lint when asked, then the build and the suite.
+      - name: The core's steps
+        id: core_3
+        uses: ./.hyperforge/.github/actions/suite-core
+        with:
+          attest_native: ${{ inputs.attest_native }}
+          c_lint: ${{ inputs.c_lint }}
+          c_smoke: ${{ inputs.c_smoke }}
+          clippy_targets: ${{ inputs.clippy_targets }}
+          crate: ${{ inputs.crate }}
+          extra_features: ${{ inputs.extra_features }}
+          leg: hyper-core.yml:core:${{ matrix.rid }}
+          lib_name: ${{ matrix.lib_name }}
+          lint: ${{ inputs.lint }}
+          mode: ${{ inputs.mode }}
+          no_std_rustflags: ${{ inputs.no_std_rustflags }}
+          project: ${{ inputs.project }}
+          rid: ${{ matrix.rid }}
+          static_libs: ${{ inputs.static_libs }}
+          static_targets: ${{ matrix.static_targets }}
+
+      # Every step below waits on this one: without the core no binding has anything to load.
+      - name: The core stands
+        id: core_ready
+        run: echo "the core built and passed on ${{ matrix.rid }}"
+
+      # ---- hyper-test-go.yml: test ----
+
+      # The leg's steps live in one action, which hyper-board.yml's legs run too (suite-go): the
+      # toolchain, the companion fetch, the lint when asked, then the build and the suite.
+      - name: The Go binding's steps
+        id: go_3
+        if: ${{ !cancelled() && steps.core_ready.outcome == 'success' }}
+        uses: ./.hyperforge/.github/actions/suite-go
+        with:
+          go_version_file: ${{ inputs.go_version_file }}
+          leg: hyper-test-go.yml:test:${{ matrix.rid }}
+          linters: ${{ inputs.linters }}
+          rid: ${{ matrix.rid }}
+
+      # ---- hyper-test-java.yml: test ----
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        id: java_3
+        if: ${{ !cancelled() && steps.core_ready.outcome == 'success' && (inputs.java) }}
+        with:
+          name: native-${{ matrix.rid }}
+          path: out
+
+      # A csproj or Gradle build that stages from rust/target/release (the empty default of
+      # the *_dir input above) expects a core built in place; this job only downloads it, so
+      # the download goes where that default looks.
+      - name: Stage the core where a dev-loop build looks
+        id: java_4
+        if: ${{ !cancelled() && steps.core_ready.outcome == 'success' && (inputs.java) && !contains(format('{0}', steps.java_3.outcome), 'failure') }}
+        run: |
+          mkdir -p rust/target/release
+          cp "out/${{ matrix.lib_name }}" rust/target/release/
+
+      # The leg's steps live in one action, which hyper-board.yml's legs run too (suite-java): the
+      # toolchain, the companion fetch, the lint when asked, then the build and the suite.
+      - name: The Java binding's steps
+        id: java_5
+        if: ${{ !cancelled() && steps.core_ready.outcome == 'success' && (inputs.java) && !contains(format('{0} {1}', steps.java_3.outcome, steps.java_4.outcome), 'failure') }}
+        uses: ./.hyperforge/.github/actions/suite-java
+        with:
+          attest_native: ${{ inputs.attest_native }}
+          crate: ${{ inputs.crate }}
+          java_jni: ${{ inputs.java_jni }}
+          java_resources_dir: ${{ inputs.java_resources_dir }}
+          jdk_distribution: ${{ matrix.jdk_distribution }}
+          jdk_floor_version: ${{ inputs.jdk_floor_version }}
+          jdk_version: ${{ inputs.jdk_version }}
+          jni_lib_name: ${{ matrix.jni_lib_name }}
+          leg: hyper-test-java.yml:test:${{ matrix.rid }}
+          lib_name: ${{ matrix.lib_name }}
+          lint: ${{ inputs.lint }}
+          mode: ${{ inputs.mode }}
+          rid: ${{ matrix.rid }}
+
+      # ---- hyper-test-typescript.yml: test ----
+      # The leg's steps live in one action, which hyper-board.yml's legs run too (suite-typescript): the
+      # toolchain, the companion fetch, the lint when asked, then the build and the suite.
+      - name: The TypeScript binding's steps
+        id: typescript_3
+        if: ${{ !cancelled() && steps.core_ready.outcome == 'success' && (inputs.node) }}
+        uses: ./.hyperforge/.github/actions/suite-typescript
+        with:
+          attest_native: ${{ inputs.attest_native }}
+          bun_version: ${{ inputs.bun_version }}
+          leg: hyper-test-typescript.yml:test:${{ matrix.rid }}
+          lint: ${{ inputs.lint }}
+          mode: ${{ inputs.mode }}
+          node: ${{ inputs.node }}
+          node_version: ${{ inputs.node_version }}
+          rid: ${{ matrix.rid }}
+
+      # ---- hyper-test-r.yml: test ----
+      # The leg's steps live in one action, which hyper-board.yml's legs run too (suite-r): the
+      # toolchain, the companion fetch, the lint when asked, then the build and the suite.
+      - name: The R binding's steps
+        id: r_3
+        if: ${{ !cancelled() && steps.core_ready.outcome == 'success' && (inputs.r) && matrix.rid != 'win-arm64' }}
+        uses: ./.hyperforge/.github/actions/suite-r
+        with:
+          leg: hyper-test-r.yml:test:${{ matrix.rid }}
+          lint: ${{ inputs.lint }}
+          mode: ${{ inputs.mode }}
+          r_floor_version: ${{ inputs.r_floor_version }}
+          r_version: ${{ inputs.r_version }}
+          rid: ${{ matrix.rid }}
+
+      # ---- hyper-test-python.yml: test ----
+      # The leg's steps live in one action, which hyper-board.yml's legs run too (suite-python): the
+      # toolchain, the companion fetch, the lint when asked, then the build and the suite.
+      - name: The Python binding's steps
+        id: python_3
+        if: ${{ !cancelled() && steps.core_ready.outcome == 'success' && (inputs.pyo3) }}
+        uses: ./.hyperforge/.github/actions/suite-python
+        with:
+          crate: ${{ inputs.crate }}
+          leg: hyper-test-python.yml:test:${{ matrix.rid }}
+          lint: ${{ inputs.lint }}
+          mode: ${{ inputs.mode }}
+          python_freethreaded_version: ${{ inputs.python_freethreaded_version }}
+          python_version: ${{ inputs.python_version }}
+          rid: ${{ matrix.rid }}
+
+      # ---- hyper-test-csharp.yml: test ----
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        id: csharp_3
+        if: ${{ !cancelled() && steps.core_ready.outcome == 'success' && (inputs.csharp) }}
+        with:
+          name: native-${{ matrix.rid }}
+          path: out
+
+      # A csproj or Gradle build that stages from rust/target/release (the empty default of
+      # the *_dir input above) expects a core built in place; this job only downloads it, so
+      # the download goes where that default looks.
+      - name: Stage the core where a dev-loop build looks
+        id: csharp_4
+        if: ${{ !cancelled() && steps.core_ready.outcome == 'success' && (inputs.csharp) && !contains(format('{0}', steps.csharp_3.outcome), 'failure') }}
+        run: |
+          mkdir -p rust/target/release
+          cp "out/${{ matrix.lib_name }}" rust/target/release/
+
+      # The static archives, laid out by repository path: csharp/{Project}/staticlibs/<rid>/ is what
+      # the Native AOT publish links when it is there.
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        id: csharp_5
+        if: ${{ !cancelled() && steps.core_ready.outcome == 'success' && (inputs.csharp) && !contains(format('{0} {1}', steps.csharp_3.outcome, steps.csharp_4.outcome), 'failure') && (inputs.mode != 'pr') }}
+        with:
+          name: static-libs
+          path: .
+
+      # The leg's steps live in one action, which hyper-board.yml's legs run too (suite-csharp): the
+      # toolchain, the companion fetch, the lint when asked, then the build and the suite.
+      - name: The C# binding's steps
+        id: csharp_6
+        if: ${{ !cancelled() && steps.core_ready.outcome == 'success' && (inputs.csharp) && !contains(format('{0} {1} {2}', steps.csharp_3.outcome, steps.csharp_4.outcome, steps.csharp_5.outcome), 'failure') }}
+        uses: ./.hyperforge/.github/actions/suite-csharp
+        with:
+          crate: ${{ inputs.crate }}
+          csharp_aot_frameworks: ${{ inputs.csharp_aot_frameworks }}
+          csharp_aot_project: ${{ inputs.csharp_aot_project }}
+          csharp_extra_runtime: ${{ inputs.csharp_extra_runtime }}
+          csharp_runtimes_dir: ${{ inputs.csharp_runtimes_dir }}
+          csharp_test_project: ${{ inputs.csharp_test_project }}
+          leg: hyper-test-csharp.yml:test:${{ matrix.rid }}
+          lib_name: ${{ matrix.lib_name }}
+          lint: ${{ inputs.lint }}
+          mode: ${{ inputs.mode }}
+          project: ${{ inputs.project }}
+          rid: ${{ matrix.rid }}
+
+      # ---- hyper-test-swift.yml: test ----
+      # Over the checkout: the artifact is laid out by repository path, so the Swift bundle's
+      # archives and info.json land in the bundle, beside the header and module map that are
+      # source. The suite links this commit's core from it.
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        id: swift_3
+        if: ${{ !cancelled() && steps.core_ready.outcome == 'success' && (inputs.swift) }}
+        with:
+          name: static-libs
+          path: .
+
+
+      # The leg's steps live in one action, which hyper-board.yml's legs run too (suite-swift): the
+      # toolchain, the companion fetch, the lint when asked, then the build and the suite.
+      - name: The Swift binding's steps
+        id: swift_4
+        if: ${{ !cancelled() && steps.core_ready.outcome == 'success' && (inputs.swift) && !contains(format('{0}', steps.swift_3.outcome), 'failure') }}
+        uses: ./.hyperforge/.github/actions/suite-swift
+        with:
+          leg: hyper-test-swift.yml:test:${{ matrix.rid }}
+          lint: ${{ inputs.lint }}
+          mode: ${{ inputs.mode }}
+          project: ${{ inputs.project }}
+          rid: ${{ matrix.rid }}
+          swift_floor_version: ${{ inputs.swift_floor_version }}
+          swift_version: ${{ inputs.swift_version }}
+
+      # ---- hyper-test-ruby.yml: test ----
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        id: ruby_3
+        if: ${{ !cancelled() && steps.core_ready.outcome == 'success' && (inputs.ruby) }}
+        with:
+          name: native-${{ matrix.rid }}
+          path: out
+
+      # The leg's steps live in one action, which hyper-board.yml's legs run too (suite-ruby): the
+      # toolchain, the companion fetch, the lint when asked, then the build and the suite.
+      - name: The Ruby binding's steps
+        id: ruby_4
+        if: ${{ !cancelled() && steps.core_ready.outcome == 'success' && (inputs.ruby) && !contains(format('{0}', steps.ruby_3.outcome), 'failure') }}
+        uses: ./.hyperforge/.github/actions/suite-ruby
+        with:
+          attest_native: ${{ inputs.attest_native }}
+          crate: ${{ inputs.crate }}
+          leg: hyper-test-ruby.yml:test:${{ matrix.rid }}
+          lib_name: ${{ matrix.lib_name }}
+          lint: ${{ inputs.lint }}
+          magnus: ${{ inputs.magnus }}
+          mode: ${{ inputs.mode }}
+          pure_env: ${{ inputs.pure_env }}
+          rid: ${{ matrix.rid }}
+          ruby_compat_version: ${{ inputs.ruby_compat_version }}
+          ruby_version: ${{ inputs.ruby_version }}
+
+      # ---- hyper-build-wheels.yml: build-wheels ----
+
+      - uses: dtolnay/rust-toolchain@b725eda525362e7cf34af9a7243cac1e3f01a7ec # stable
+        id: wheels_3
+        env:
+          CRATE: ${{ inputs.crate }}
+          RID: ${{ matrix.rid }}
+          GIL_PYTHON: ${{ inputs.python_version }}
+          FT_PYTHON: ${{ inputs.wheels_python_freethreaded_version }}
+          ABI3T_PYTHON: ${{ inputs.python_abi3t_version }}
+        if: ${{ !cancelled() && steps.core_ready.outcome == 'success' && (inputs.mode != 'pr' && inputs.native_wheels) }}
+        with:
+          targets: ${{ matrix.rid == 'osx-x64' && 'x86_64-apple-darwin' || '' }}
+
+
+      # The hosted arm64 images ship with Rosetta 2; this is for the day one does not.
+      - name: Make sure Rosetta 2 is there for the x64 Python
+        id: wheels_4
+        env:
+          CRATE: ${{ inputs.crate }}
+          RID: ${{ matrix.rid }}
+          GIL_PYTHON: ${{ inputs.python_version }}
+          FT_PYTHON: ${{ inputs.wheels_python_freethreaded_version }}
+          ABI3T_PYTHON: ${{ inputs.python_abi3t_version }}
+        if: ${{ !cancelled() && steps.core_ready.outcome == 'success' && (inputs.mode != 'pr' && inputs.native_wheels) && !contains(format('{0}', steps.wheels_3.outcome), 'failure') && (matrix.rid == 'osx-x64') }}
+        shell: bash -e {0}
+        run: |
+          set -euo pipefail
+          if ! arch -x86_64 /usr/bin/true 2>/dev/null; then
+            softwareupdate --install-rosetta --agree-to-license
+          fi
+          arch -x86_64 /usr/bin/true
+
+
+      # Every interpreter a wheel is built with or installed on. The musl legs need none of
+      # them: maturin builds those in its own image, and the wheels are installed in
+      # containers. `architecture` is empty on every row but osx-x64, which setup-python
+      # reads as the runner's own. Only the last one, the GIL CPython, goes on PATH; the
+      # others are reached by the paths they report.
+      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
+        id: wheels_ft-python
+        env:
+          CRATE: ${{ inputs.crate }}
+          RID: ${{ matrix.rid }}
+          GIL_PYTHON: ${{ inputs.python_version }}
+          FT_PYTHON: ${{ inputs.wheels_python_freethreaded_version }}
+          ABI3T_PYTHON: ${{ inputs.python_abi3t_version }}
+        if: ${{ !cancelled() && steps.core_ready.outcome == 'success' && (inputs.mode != 'pr' && inputs.native_wheels) && !contains(format('{0} {1}', steps.wheels_3.outcome, steps.wheels_4.outcome), 'failure') && (inputs.wheels_python_freethreaded_version != '' && !startsWith(matrix.rid, 'linux-musl-')) }}
+        with:
+          python-version: ${{ inputs.wheels_python_freethreaded_version }}
+          architecture: ${{ matrix.python_arch }}
+          update-environment: false
+
+
+      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
+        id: wheels_abi3t-python
+        env:
+          CRATE: ${{ inputs.crate }}
+          RID: ${{ matrix.rid }}
+          GIL_PYTHON: ${{ inputs.python_version }}
+          FT_PYTHON: ${{ inputs.wheels_python_freethreaded_version }}
+          ABI3T_PYTHON: ${{ inputs.python_abi3t_version }}
+        if: ${{ !cancelled() && steps.core_ready.outcome == 'success' && (inputs.mode != 'pr' && inputs.native_wheels) && !contains(format('{0} {1} {2}', steps.wheels_3.outcome, steps.wheels_4.outcome, steps.wheels_ft-python.outcome), 'failure') && (!startsWith(matrix.rid, 'linux-musl-')) }}
+        with:
+          python-version: ${{ inputs.python_abi3t_version }}
+          architecture: ${{ matrix.python_arch }}
+          update-environment: false
+
+
+      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
+        id: wheels_abi3t-ft-python
+        env:
+          CRATE: ${{ inputs.crate }}
+          RID: ${{ matrix.rid }}
+          GIL_PYTHON: ${{ inputs.python_version }}
+          FT_PYTHON: ${{ inputs.wheels_python_freethreaded_version }}
+          ABI3T_PYTHON: ${{ inputs.python_abi3t_version }}
+        if: ${{ !cancelled() && steps.core_ready.outcome == 'success' && (inputs.mode != 'pr' && inputs.native_wheels) && !contains(format('{0} {1} {2} {3}', steps.wheels_3.outcome, steps.wheels_4.outcome, steps.wheels_ft-python.outcome, steps.wheels_abi3t-python.outcome), 'failure') && (!startsWith(matrix.rid, 'linux-musl-')) }}
+        with:
+          python-version: ${{ inputs.python_abi3t_version }}t
+          architecture: ${{ matrix.python_arch }}
+          update-environment: false
+
+
+      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
+        id: wheels_gil-python
+        env:
+          CRATE: ${{ inputs.crate }}
+          RID: ${{ matrix.rid }}
+          GIL_PYTHON: ${{ inputs.python_version }}
+          FT_PYTHON: ${{ inputs.wheels_python_freethreaded_version }}
+          ABI3T_PYTHON: ${{ inputs.python_abi3t_version }}
+        if: ${{ !cancelled() && steps.core_ready.outcome == 'success' && (inputs.mode != 'pr' && inputs.native_wheels) && !contains(format('{0} {1} {2} {3} {4}', steps.wheels_3.outcome, steps.wheels_4.outcome, steps.wheels_ft-python.outcome, steps.wheels_abi3t-python.outcome, steps.wheels_abi3t-ft-python.outcome), 'failure') }}
+        with:
+          python-version: ${{ inputs.python_version }}
+          architecture: ${{ matrix.python_arch }}
+
+
+      # The pinned companion (companion-pins): nothing without a `companions` block in
+      # hyper.json, the release guard alone in a release dispatch, and otherwise the Cargo
+      # patch, proven (on Linux maturin builds in its own image, where before-script-linux
+      # below writes and proves it again), and the requirement rewritten to the pin's version,
+      # which each wheel built below then carries. Every interpreter a wheel is installed on
+      # takes the pinned wheel pip chooses for it, and proves it, in the install step: none
+      # here, since osx-x64's runs under Rosetta and the musl ones in containers.
+      - name: Fetch the companions
+        id: wheels_companions
+        if: ${{ !cancelled() && steps.core_ready.outcome == 'success' && (inputs.mode != 'pr' && inputs.native_wheels) && !contains(format('{0} {1} {2} {3} {4} {5}', steps.wheels_3.outcome, steps.wheels_4.outcome, steps.wheels_ft-python.outcome, steps.wheels_abi3t-python.outcome, steps.wheels_abi3t-ft-python.outcome, steps.wheels_gil-python.outcome), 'failure') }}
+        uses: ./.hyperforge/.github/actions/fetch-companions
+        env:
+          CRATE: ${{ inputs.crate }}
+          RID: ${{ matrix.rid }}
+          GIL_PYTHON: ${{ inputs.python_version }}
+          FT_PYTHON: ${{ inputs.wheels_python_freethreaded_version }}
+          ABI3T_PYTHON: ${{ inputs.python_abi3t_version }}
+          HYPER_COMPANION_PYTHON: none
+        with:
+          leg: hyper-build-wheels.yml:build-wheels:${{ matrix.rid }}
+
+
+      # Two maturin runs, not one with every interpreter: given an abi3t-capable one beside
+      # the GIL CPython, maturin builds abi3t once and makes the GIL wheel version-specific
+      # (cp314-cp314), which loses the abi3 wheel 3.11-3.13 install. On Linux maturin runs in
+      # its own image, where the runner's interpreters don't exist, so they go by name: the
+      # manylinux image has them all under /opt/python, and in the musl cross image, which
+      # has none, maturin uses its own sysconfig for each.
+      - name: Choose the interpreters maturin builds with
+        id: wheels_interpreters
+        if: ${{ !cancelled() && steps.core_ready.outcome == 'success' && (inputs.mode != 'pr' && inputs.native_wheels) && !contains(format('{0} {1} {2} {3} {4} {5} {6}', steps.wheels_3.outcome, steps.wheels_4.outcome, steps.wheels_ft-python.outcome, steps.wheels_abi3t-python.outcome, steps.wheels_abi3t-ft-python.outcome, steps.wheels_gil-python.outcome, steps.wheels_companions.outcome), 'failure') }}
+        shell: bash
+        env:
+          CRATE: ${{ inputs.crate }}
+          RID: ${{ matrix.rid }}
+          GIL_PYTHON: ${{ inputs.python_version }}
+          FT_PYTHON: ${{ inputs.wheels_python_freethreaded_version }}
+          ABI3T_PYTHON: ${{ inputs.python_abi3t_version }}
+          GIL_PATH: ${{ steps.wheels_gil-python.outputs.python-path }}
+          FT_PATH: ${{ steps.wheels_ft-python.outputs.python-path }}
+          ABI3T_PATH: ${{ steps.wheels_abi3t-python.outputs.python-path }}
+        run: |
+          set -euo pipefail
+          if [[ "$RID" == linux-* ]]; then
+            abi3="python$GIL_PYTHON"
+            rest="${FT_PYTHON:+python$FT_PYTHON }python$ABI3T_PYTHON"
+          else
+            abi3="$GIL_PATH"
+            rest="${FT_PYTHON:+$FT_PATH }$ABI3T_PATH"
+          fi
+          echo "abi3=$abi3" >> "$GITHUB_OUTPUT"
+          echo "rest=$rest" >> "$GITHUB_OUTPUT"
+
+
+      - name: Build the abi3 wheel
+        id: wheels_11
+        env:
+          CRATE: ${{ inputs.crate }}
+          RID: ${{ matrix.rid }}
+          GIL_PYTHON: ${{ inputs.python_version }}
+          FT_PYTHON: ${{ inputs.wheels_python_freethreaded_version }}
+          ABI3T_PYTHON: ${{ inputs.python_abi3t_version }}
+        if: ${{ !cancelled() && steps.core_ready.outcome == 'success' && (inputs.mode != 'pr' && inputs.native_wheels) && !contains(format('{0} {1} {2} {3} {4} {5} {6} {7}', steps.wheels_3.outcome, steps.wheels_4.outcome, steps.wheels_ft-python.outcome, steps.wheels_abi3t-python.outcome, steps.wheels_abi3t-ft-python.outcome, steps.wheels_gil-python.outcome, steps.wheels_companions.outcome, steps.wheels_interpreters.outcome), 'failure') }}
+        uses: PyO3/maturin-action@e83996d129638aa358a18fbd1dfb82f0b0fb5d3b # v1.51.0
+        with:
+          working-directory: python
+          target: ${{ matrix.target }}
+          manylinux: ${{ matrix.manylinux != '' && matrix.manylinux || 'off' }}
+          args: --release --out dist -i ${{ steps.wheels_interpreters.outputs.abi3 }}
+          # The pinned companion inside maturin's image, which has a $CARGO_HOME of its own and
+          # mounts the checkout at its own path: the patch, and its proof before maturin builds
+          # (companion_container.sh). Nothing without .companions/env.
+          before-script-linux: |
+            . "$GITHUB_WORKSPACE/.hyperforge/.github/scripts/companion_container.sh"
+            companion_cargo "$GITHUB_WORKSPACE" "$GITHUB_WORKSPACE" "$GITHUB_WORKSPACE/rust"
+
+
+      - name: Build the free-threaded and abi3t wheels
+        id: wheels_12
+        env:
+          CRATE: ${{ inputs.crate }}
+          RID: ${{ matrix.rid }}
+          GIL_PYTHON: ${{ inputs.python_version }}
+          FT_PYTHON: ${{ inputs.wheels_python_freethreaded_version }}
+          ABI3T_PYTHON: ${{ inputs.python_abi3t_version }}
+        if: ${{ !cancelled() && steps.core_ready.outcome == 'success' && (inputs.mode != 'pr' && inputs.native_wheels) && !contains(format('{0} {1} {2} {3} {4} {5} {6} {7} {8}', steps.wheels_3.outcome, steps.wheels_4.outcome, steps.wheels_ft-python.outcome, steps.wheels_abi3t-python.outcome, steps.wheels_abi3t-ft-python.outcome, steps.wheels_gil-python.outcome, steps.wheels_companions.outcome, steps.wheels_interpreters.outcome, steps.wheels_11.outcome), 'failure') }}
+        uses: PyO3/maturin-action@e83996d129638aa358a18fbd1dfb82f0b0fb5d3b # v1.51.0
+        with:
+          working-directory: python
+          target: ${{ matrix.target }}
+          manylinux: ${{ matrix.manylinux != '' && matrix.manylinux || 'off' }}
+          args: --release --out dist -i ${{ steps.wheels_interpreters.outputs.rest }}
+          # The pinned companion inside maturin's image, which has a $CARGO_HOME of its own and
+          # mounts the checkout at its own path: the patch, and its proof before maturin builds
+          # (companion_container.sh). Nothing without .companions/env.
+          before-script-linux: |
+            . "$GITHUB_WORKSPACE/.hyperforge/.github/scripts/companion_container.sh"
+            companion_cargo "$GITHUB_WORKSPACE" "$GITHUB_WORKSPACE" "$GITHUB_WORKSPACE/rust"
+
+
+      # Each wheel itself — maturin's packaging, the bundled libraries, the tag pip selects
+      # it by — installed and imported on every interpreter it is for, before anything is
+      # attested or uploaded. hyper-test-python.yml tests the extension as a staged
+      # library; through 0.3.0 the wheels went to PyPI without being installed once. The
+      # check is small on purpose: the right backend loaded, the core inside reports the
+      # version in rust/Cargo.toml (also the version in the wheel's file name), and the GIL
+      # is off on a free-threaded interpreter after the import, which is the extension
+      # declaring it needs none (an extension that doesn't gets the GIL switched back on,
+      # with a RuntimeWarning, here an error). Each interpreter installs the wheel by its own
+      # path, so pip refuses it outright if its tags don't fit, and its dependencies come
+      # from PyPI: a package depending on another Hyper* one needs that one's free-threaded
+      # wheels published first. Each musl wheel must carry its own libgcc_s, and the abi3 one
+      # is installed on a bare Alpine image, where a wheel without it cannot import. The
+      # abi3t one goes on Alpine's 3.15 image, and the free-threaded installs run on the pypa
+      # musllinux image, since Alpine's python images have no free-threaded build.
+      - name: Install each wheel and call into it
+        id: wheels_13
+        if: ${{ !cancelled() && steps.core_ready.outcome == 'success' && (inputs.mode != 'pr' && inputs.native_wheels) && !contains(format('{0} {1} {2} {3} {4} {5} {6} {7} {8} {9}', steps.wheels_3.outcome, steps.wheels_4.outcome, steps.wheels_ft-python.outcome, steps.wheels_abi3t-python.outcome, steps.wheels_abi3t-ft-python.outcome, steps.wheels_gil-python.outcome, steps.wheels_companions.outcome, steps.wheels_interpreters.outcome, steps.wheels_11.outcome, steps.wheels_12.outcome), 'failure') }}
+        shell: bash
+        env:
+          CRATE: ${{ inputs.crate }}
+          RID: ${{ matrix.rid }}
+          GIL_PYTHON: ${{ inputs.python_version }}
+          FT_PYTHON: ${{ inputs.wheels_python_freethreaded_version }}
+          ABI3T_PYTHON: ${{ inputs.python_abi3t_version }}
+          COMPANIONS: ${{ steps.wheels_companions.outputs.active }}
+          FETCH_PYTHON: ${{ steps.wheels_companions.outputs.python }}
+        run: |
+          set -euo pipefail
+          want=$(sed -n 's/^version = "\(.*\)"/\1/p' rust/Cargo.toml | head -1)
+          abi3=$(ls python/dist/"$CRATE-$want"-cp311-abi3-*.whl)
+          abi3t=$(ls python/dist/"$CRATE-$want"-cp3*-abi3.abi3t-*.whl)
+          wheels=(python/dist/*.whl)
+          expected=2
+          if [[ -n "$FT_PYTHON" ]]; then
+            ft_tag="cp${FT_PYTHON%t}"; ft_tag="${ft_tag/./}"
+            ft=$(ls python/dist/"$CRATE-$want-$ft_tag-${ft_tag}t"-*.whl)
+            expected=3
+          fi
+          if [[ "${#wheels[@]}" -ne "$expected" ]]; then
+            echo "::error::Expected $expected wheels, found ${#wheels[@]}: ${wheels[*]}"
+            exit 1
+          fi
+          check() {
+            echo "import sys, $CRATE; assert $CRATE.native_version() == '$want', $CRATE.native_version(); assert getattr(sys, '_is_gil_enabled', lambda: True)() == $1, 'GIL enabled: ' + str(sys._is_gil_enabled()); print('$CRATE', $CRATE.native_version(), 'on', sys.version.split()[0], 'GIL', sys._is_gil_enabled())"
+          }
+          # A pinned companion: each interpreter takes the pinned wheel pip chooses for it from
+          # the staged ones, installed and proven before the consumer's (whose requirement is
+          # the pin's version, which that copy meets), and proven again after it. In a
+          # container, the Forge's own scripts run from the mounted checkout (companion_python).
+          forge=.hyperforge/.github/scripts
+          companion=""
+          if [[ "$COMPANIONS" == true ]]; then
+            companion='. /src/'"$forge"'/companion_container.sh && companion_python /src /src/'"$forge"' '
+          fi
+          if [[ "$RID" == linux-musl-* ]]; then
+            # $1 image, $2 a setup command or "", $3 the interpreter, $4 the install and check.
+            # Without a pin, the image runs "$2 && $4" alone; with one, $4 runs between the
+            # companion's install and its second proof, the checkout mounted for the Forge's
+            # scripts and the pinned files.
+            in_docker() {
+              if [[ -z "$companion" ]]; then
+                docker run --rm -v "$PWD/python/dist:/dist:ro" "$1" sh -euc "${2:+$2 && }$4"
+                return
+              fi
+              local script="${companion}$3 wire; { $4; }; ${companion}$3 origin"
+              [[ -n "$2" ]] && script="$2 && $script"
+              docker run --rm -e PIP_ROOT_USER_ACTION=ignore -v "$PWD:/src:ro" -v "$PWD/python/dist:/dist:ro" "$1" sh -euc "$script"
+            }
+            for wheel in "${wheels[@]}"; do
+              if ! python -m zipfile -l "$wheel" | grep "$CRATE.libs/libgcc_s-" >/dev/null; then
+                echo "::error::$wheel does not bundle libgcc_s"
+                exit 1
+              fi
+            done
+            # Only the GIL image is bare: from 3.15, Alpine's python image links the system
+            # mpdecimal, which brings libstdc++ and libgcc with it.
+            in_docker "python:$GIL_PYTHON-alpine" "" python3 "if ls /usr/lib/libgcc_s* >/dev/null 2>&1; then echo libgcc is installed, so this run proves nothing; exit 1; fi; pip install -q --root-user-action=ignore /dist/$(basename "$abi3") && python -W error::RuntimeWarning -c \"$(check True)\""
+            in_docker "python:$ABI3T_PYTHON-alpine" "" python3 "pip install -q --root-user-action=ignore /dist/$(basename "$abi3t") && python -W error::RuntimeWarning -c \"$(check True)\""
+            arch=x86_64; [[ "$RID" == *-arm64 ]] && arch=aarch64
+            pypa=quay.io/pypa/musllinux_1_2_$arch
+            pairs="${ABI3T_PYTHON}t:$(basename "$abi3t")"
+            [[ -n "$FT_PYTHON" ]] && pairs="$FT_PYTHON:$(basename "$ft") $pairs"
+            for pair in $pairs; do
+              v="${pair%%:*}"; v="${v%t}"; tag="cp${v/./}"
+              in_docker "$pypa" "/opt/python/$tag-${tag}t/bin/python -m venv /v" /v/bin/python "/v/bin/pip install -q /dist/${pair#*:} && /v/bin/python -W error::RuntimeWarning -c \"$(check False)\""
+            done
+          else
+            # The osx-x64 leg runs on an arm64 runner. setup-python's "x64" macOS build is
+            # the python.org installer, which is a universal binary, and a universal binary
+            # runs its arm64 slice there — where pip rightly refuses an x86_64 wheel ("not a
+            # supported wheel on this platform", the 0.4.0 releases' first run). `arch
+            # -x86_64` runs the Intel slice under Rosetta, which is the interpreter this
+            # wheel is for. A function, not an empty array: macOS ships bash 3.2, where
+            # expanding an empty array under `set -u` is an "unbound variable" error.
+            run() { "$@"; }
+            if [[ "$RID" == osx-x64 ]]; then run() { arch -x86_64 "$@"; }; fi
+            # With a pin: --force-reinstall reinstalls the wheel's dependencies too, from the
+            # index, which would replace the pinned companion; with --no-deps it reinstalls the
+            # wheel alone, and the plain install then finds the pin meeting its requirement.
+            under=""
+            if [[ "$RID" == osx-x64 ]]; then under="arch -x86_64 "; fi
+            on() {
+              local name=$1 py=$2 wheel=$3 gil=$4
+              run "$py" -c 'import platform, sys; print("'"$name"' interpreter:", platform.machine(), sys.version.split()[0])'
+              if [[ -n "$companion" ]]; then
+                "$FETCH_PYTHON" "$forge/companion_wire.py" python --root . --python "$under$py"
+                run "$py" -m pip install --quiet --force-reinstall --no-deps "$wheel"
+                run "$py" -m pip install --quiet "$wheel"
+                "$FETCH_PYTHON" "$forge/companion_origin.py" python --root . --python "$under$py"
+              else
+                run "$py" -m pip install --quiet --force-reinstall "$wheel"
+              fi
+              (cd "$RUNNER_TEMP" && run "$py" -W error::RuntimeWarning -c "$(check "$gil")")
+            }
+            on gil "${{ steps.wheels_gil-python.outputs.python-path }}" "$abi3" True
+            if [[ -n "$FT_PYTHON" ]]; then
+              on ft "${{ steps.wheels_ft-python.outputs.python-path }}" "$ft" False
+            fi
+            on abi3t "${{ steps.wheels_abi3t-python.outputs.python-path }}" "$abi3t" True
+            on abi3t-ft "${{ steps.wheels_abi3t-ft-python.outputs.python-path }}" "$abi3t" False
+          fi
+
+
+      # `pip download` hands a consumer a compiled extension module sealed inside the
+      # package rather than as a file of its own, so the wheel is what gets attested. A
+      # caller's release verifies this before it publishes, and a consumer can afterwards:
+      #
+      #     gh attestation verify <wheel> --repo <owner>/<repo> --signer-repo SkunkWerkx/.github
+      #
+      # --signer-repo because this step lives in the forge: Fulcio records the forge as the
+      # build signer and the calling repository as the source, and `--repo` alone asserts
+      # both are the caller. gh-action-pypi-publish's PEP 740 attestations are separate:
+      # they live on PyPI and are made at publish time, from the caller's own workflow.
+      - name: Attest wheel build provenance
+        id: wheels_14
+        env:
+          CRATE: ${{ inputs.crate }}
+          RID: ${{ matrix.rid }}
+          GIL_PYTHON: ${{ inputs.python_version }}
+          FT_PYTHON: ${{ inputs.wheels_python_freethreaded_version }}
+          ABI3T_PYTHON: ${{ inputs.python_abi3t_version }}
+        if: ${{ !cancelled() && steps.core_ready.outcome == 'success' && (inputs.mode != 'pr' && inputs.native_wheels) && !contains(format('{0} {1} {2} {3} {4} {5} {6} {7} {8} {9} {10}', steps.wheels_3.outcome, steps.wheels_4.outcome, steps.wheels_ft-python.outcome, steps.wheels_abi3t-python.outcome, steps.wheels_abi3t-ft-python.outcome, steps.wheels_gil-python.outcome, steps.wheels_companions.outcome, steps.wheels_interpreters.outcome, steps.wheels_11.outcome, steps.wheels_12.outcome, steps.wheels_13.outcome), 'failure') && (inputs.attest && github.event.inputs.purpose == 'release') }}
+        uses: actions/attest-build-provenance@4d101475d8b20a2381f78447822ac1eab6504dd8 # v4.2.2
+        with:
+          subject-path: python/dist/*.whl
+
+
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        id: wheels_15
+        env:
+          CRATE: ${{ inputs.crate }}
+          RID: ${{ matrix.rid }}
+          GIL_PYTHON: ${{ inputs.python_version }}
+          FT_PYTHON: ${{ inputs.wheels_python_freethreaded_version }}
+          ABI3T_PYTHON: ${{ inputs.python_abi3t_version }}
+        if: ${{ !cancelled() && steps.core_ready.outcome == 'success' && (inputs.mode != 'pr' && inputs.native_wheels) && !contains(format('{0} {1} {2} {3} {4} {5} {6} {7} {8} {9} {10} {11}', steps.wheels_3.outcome, steps.wheels_4.outcome, steps.wheels_ft-python.outcome, steps.wheels_abi3t-python.outcome, steps.wheels_abi3t-ft-python.outcome, steps.wheels_gil-python.outcome, steps.wheels_companions.outcome, steps.wheels_interpreters.outcome, steps.wheels_11.outcome, steps.wheels_12.outcome, steps.wheels_13.outcome, steps.wheels_14.outcome), 'failure') }}
+        with:
+          name: pypi-wheels-${{ matrix.rid }}
+          path: python/dist/*.whl
+          if-no-files-found: error
+
+      - name: Disk left
+        if: always()
+        run: df -h . || true
+
+  leg-musl:
+    if: inputs.musl && inputs.mode != 'pr'
+    name: ${{ matrix.rid }}
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - rid: "linux-musl-x64"
+            os: "ubuntu-26.04"
+            static_target: "x86_64-unknown-linux-musl"
+            target: "x86_64-unknown-linux-musl"
+            manylinux: "musllinux_1_2"
+            python_arch: ""
+          - rid: "linux-musl-arm64"
+            os: "ubuntu-26.04-arm"
+            static_target: "aarch64-unknown-linux-musl"
+            target: "aarch64-unknown-linux-musl"
+            manylinux: "musllinux_1_2"
+            python_arch: ""
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 120
+    defaults:
+      run:
+        shell: bash
+    steps:
+      # ---- hyper-core.yml: core-musl ----
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+
+
+      - name: Validate Forge workflow revision
+        shell: bash
+        env:
+          FORGE_WORKFLOW_SHA: ${{ job.workflow_sha }}
+        run: |
+          [[ "$FORGE_WORKFLOW_SHA" =~ ^[0-9a-f]{40}$ ]] || { echo "::error::Forge workflow revision must be a full immutable commit SHA"; exit 1; }
+
+
+      - name: Check out the executing Forge revision
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          repository: ${{ job.workflow_repository }}
+          ref: ${{ job.workflow_sha }}
+          path: .hyperforge
+          persist-credentials: false
+
+
+      # The job's own toolchain, before the fetch: its wiring runs cargo on the runner, and the
+      # static archive below is built there too.
+      - uses: dtolnay/rust-toolchain@b725eda525362e7cf34af9a7243cac1e3f01a7ec # stable
+        id: core_3
+
+
+      # The pinned companion (companion-pins): nothing without a `companions` block in
+      # hyper.json, the release guard alone in a release dispatch, and otherwise the Cargo
+      # patch, proven; the Alpine build writes its own and proves it inside (build-musl.sh).
+      - name: Fetch the companions
+        id: core_companions
+        uses: ./.hyperforge/.github/actions/fetch-companions
+        with:
+          leg: hyper-core.yml:core-musl:${{ matrix.rid }}
+
+
+      # The crate's own suite runs inside the container as part of this step, and the
+      # library is held to one NEEDED entry, musl's libc; see build-musl.sh for the three
+      # linker facts it encodes.
+      - name: Build, test, upload and attest the core
+        id: core_native_lib
+        uses: ./.hyperforge/.github/actions/musl-native
+        with:
+          crate: ${{ inputs.crate }}
+          rid: ${{ matrix.rid }}
+          attest: ${{ inputs.attest_native && github.event.inputs.purpose == 'release' }}
+
+
+      - name: Build this leg's static library
+        id: core_6
+        if: ${{ !cancelled() && steps.core_native_lib.conclusion == 'success' && inputs.static_libs }}
+        uses: ./.hyperforge/.github/actions/static-libs
+        with:
+          crate: ${{ inputs.crate }}
+          project: ${{ inputs.project }}
+          targets: ${{ matrix.static_target }}
+          upload: "false"
+
+
+      - name: Name this RID's library and the smoke script
+        id: core_names
+        env:
+          RID: ${{ matrix.rid }}
+        shell: bash -e {0}
+        run: |
+          set -euo pipefail
+          python3 - "$RID" >> "$GITHUB_OUTPUT" <<'PY'
+          import sys
+          sys.path.insert(0, '.hyperforge/.github/scripts')
+          import hyper_config
+          cfg = hyper_config.load('.')
+          print(f'lib={cfg.lib_name(sys.argv[1])}')
+          print(f'smoke={cfg.cdylib_smoke or ""}')
+          print('exports=' + ' '.join(sorted(cfg.core_exports())))
+          PY
+
+
+      # nm on the runner reads the musl ELF the composite built; the ctypes load runs in a
+      # python:3-alpine container, the only place that library loads.
+      - name: Check the cdylib exports
+        id: core_8
+        env:
+          LIB: ${{ steps.core_native_lib.outputs.lib }}
+          WANT: ${{ steps.core_names.outputs.exports }}
+        shell: bash -e {0}
+        run: |
+          set -euo pipefail
+          exports=$(nm -D --defined-only "$LIB" | awk '$2 == "T" {print $3}' | sort)
+          echo "$exports"
+          want=$(tr ' ' '\n' <<<"$WANT" | sort)
+          if [ "$exports" != "$want" ]; then
+            echo "::error::exports differ from the source's C ABI: $(diff <(echo "$want") <(echo "$exports") | grep '^[<>]' | tr '\n' ' ')"
+            exit 1
+          fi
+
+
+      - name: Load it and call every export in Alpine
+        id: core_9
+        if: ${{ steps.core_names.outputs.smoke != '' }}
+        env:
+          LIB: ${{ steps.core_native_lib.outputs.lib }}
+          SMOKE: ${{ steps.core_names.outputs.smoke }}
+        shell: bash -e {0}
+        run: |
+          docker run --rm -v "$PWD:/work:ro" -w /work -e LIB -e SMOKE python:3-alpine \
+            sh -c 'python -I "$SMOKE" "$LIB" rust/Cargo.toml'
+
+
+      - name: The smoke takes the pinned companion
+        id: core_10
+        if: ${{ inputs.c_smoke && inputs.static_libs && steps.core_companions.outputs.active == 'true' }}
+        env:
+          FETCH_PYTHON: ${{ steps.core_companions.outputs.python }}
+          RID: ${{ matrix.rid }}
+        shell: bash -e {0}
+        run: '"$FETCH_PYTHON" .hyperforge/.github/scripts/companion_origin.py c --root . --installed --rid "$RID"'
+
+
+      # The host's <NAME>_PACKAGES names a runner path: with a pinned companion, the twin below
+      # has companion_c set the container's and prove it there before the smoke.
+      - name: Smoke-test the C archive
+        id: core_11
+        if: ${{ inputs.c_smoke && inputs.static_libs && steps.core_companions.outputs.active != 'true' }}
+        env:
+          CRATE: ${{ inputs.crate }}
+          PROJECT: ${{ inputs.project }}
+          RID: ${{ matrix.rid }}
+          LIB: ${{ steps.core_native_lib.outputs.lib }}
+        shell: bash -e {0}
+        run: |
+          set -euo pipefail
+          static="csharp/$PROJECT/staticlibs/$RID/lib$CRATE.a"
+          [ -f "$static" ] || { echo "::error::no static archive at $static (csharp/$PROJECT must exist for the static-libs composite to place one)"; exit 1; }
+          VERSION=$(sed -n 's/^version = "\(.*\)"/\1/p' rust/Cargo.toml | head -n 1)
+          PACKAGE=$(python3 .hyperforge/.github/scripts/c_package.py assemble --rid "$RID" --out c-archive \
+                      --static "$static" --shared "$LIB")
+          export PACKAGE VERSION
+          docker run --rm -v "$PWD:/work" -w /work -e PACKAGE -e VERSION -e SMOKE_CXX=1 alpine:3.22 sh -c \
+            'apk add -q bash build-base cmake pkgconf && bash c/smoke/run.sh "$PACKAGE" "$VERSION"'
+
+
+      - name: Smoke-test the C archive, the companion pinned
+        id: core_12
+        if: ${{ inputs.c_smoke && inputs.static_libs && steps.core_companions.outputs.active == 'true' }}
+        env:
+          CRATE: ${{ inputs.crate }}
+          PROJECT: ${{ inputs.project }}
+          RID: ${{ matrix.rid }}
+          LIB: ${{ steps.core_native_lib.outputs.lib }}
+        shell: bash -e {0}
+        run: |
+          set -euo pipefail
+          static="csharp/$PROJECT/staticlibs/$RID/lib$CRATE.a"
+          [ -f "$static" ] || { echo "::error::no static archive at $static (csharp/$PROJECT must exist for the static-libs composite to place one)"; exit 1; }
+          VERSION=$(sed -n 's/^version = "\(.*\)"/\1/p' rust/Cargo.toml | head -n 1)
+          PACKAGE=$(python3 .hyperforge/.github/scripts/c_package.py assemble --rid "$RID" --out c-archive \
+                      --static "$static" --shared "$LIB")
+          export PACKAGE VERSION
+          docker run --rm -v "$PWD:/work" -w /work -e PACKAGE -e VERSION -e RID -e SMOKE_CXX=1 alpine:3.22 sh -c \
+            'apk add -q bash build-base cmake pkgconf && . /work/.hyperforge/.github/scripts/companion_container.sh && companion_c /work "$RID" && bash c/smoke/run.sh "$PACKAGE" "$VERSION"'
+
+      # Every step below waits on this one: without the core no binding has anything to load.
+      - name: The core stands
+        id: core_ready
+        run: echo "the core built and passed on ${{ matrix.rid }}"
+
+      # ---- hyper-test-go.yml: test-musl ----
+
+      # The host's go wires the replace and proves it; the suite's own Go is the image's.
+      - uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7.1.0
+        id: go_3
+        if: ${{ !cancelled() && steps.core_ready.outcome == 'success' && (inputs.mode != 'pr') }}
+        with:
+          go-version-file: ${{ inputs.go_version_file }}
+          cache: false
+
+
+      # The pinned companion (companion-pins): nothing without a `companions` block in
+      # hyper.json, the release guard alone in a release dispatch, and otherwise the Go
+      # replace, proven; the Alpine suite rewrites it for its copy and proves it inside
+      # (suite-musl.sh).
+      - name: Fetch the companions
+        id: go_4
+        if: ${{ !cancelled() && steps.core_ready.outcome == 'success' && (inputs.mode != 'pr') && !contains(format('{0}', steps.go_3.outcome), 'failure') }}
+        uses: ./.hyperforge/.github/actions/fetch-companions
+        with:
+          leg: hyper-test-go.yml:test-musl:${{ matrix.rid }}
+
+
+      - name: Resolve the Alpine image that follows go.mod
+        id: go_images
+        if: ${{ !cancelled() && steps.core_ready.outcome == 'success' && (inputs.mode != 'pr') && !contains(format('{0} {1}', steps.go_3.outcome, steps.go_4.outcome), 'failure') }}
+        env:
+          GO_MOD: ${{ inputs.go_version_file }}
+        run: |
+          set -euo pipefail
+          minor=$(sed -n 's/^go \([0-9]*\.[0-9]*\).*/\1/p' "$GO_MOD")
+          [ -n "$minor" ] || { echo "::error::$GO_MOD has no go line"; exit 1; }
+          echo "go=golang:$minor-alpine" >> "$GITHUB_OUTPUT"
+
+
+      # The suite on the image, CGO_ENABLED=0, nothing linked, no library mounted — see
+      # suite-musl.sh.
+      - name: Go on Alpine (the suite, CGO_ENABLED=0)
+        id: go_6
+        if: ${{ !cancelled() && steps.core_ready.outcome == 'success' && (inputs.mode != 'pr') && !contains(format('{0} {1} {2}', steps.go_3.outcome, steps.go_4.outcome, steps.go_images.outcome), 'failure') }}
+        uses: ./.hyperforge/.github/actions/musl-suite
+        with:
+          binding: go
+          crate: ${{ inputs.crate }}
+          rid: ${{ matrix.rid }}
+          image: ${{ steps.go_images.outputs.go }}
+
+      # ---- hyper-test-java.yml: test-musl ----
+
+      # The runner's own toolchains, for the fetch's wiring (cargo update, and the pin's Gradle
+      # publishing it with this RID's musl natives); the Alpine build and suite have their own.
+      - uses: dtolnay/rust-toolchain@b725eda525362e7cf34af9a7243cac1e3f01a7ec # stable
+        id: java_3
+        if: ${{ !cancelled() && steps.core_ready.outcome == 'success' && (inputs.java && inputs.mode != 'pr') }}
+
+      - uses: actions/setup-java@d1374f8ac74474200d16ef8ecee22c7ae7a51880 # v6.3.0
+        id: java_4
+        if: ${{ !cancelled() && steps.core_ready.outcome == 'success' && (inputs.java && inputs.mode != 'pr') && !contains(format('{0}', steps.java_3.outcome), 'failure') }}
+        with:
+          distribution: temurin
+          java-version: ${{ inputs.jdk_version }}
+
+
+      # The pinned companion (companion-pins): nothing without a `companions` block in hyper.json,
+      # the release guard alone in a release dispatch, and otherwise the Cargo patch, proven on the
+      # runner, and again inside the Alpine JNI build (build-musl.sh); and the pin published into
+      # the job-local Maven repository, which the Alpine suite copies, serves through its own init
+      # script and proves before the suite (suite-musl.sh's companion_java).
+      - name: Fetch the companions
+        id: java_companions
+        if: ${{ !cancelled() && steps.core_ready.outcome == 'success' && (inputs.java && inputs.mode != 'pr') && !contains(format('{0} {1}', steps.java_3.outcome, steps.java_4.outcome), 'failure') }}
+        uses: ./.hyperforge/.github/actions/fetch-companions
+        with:
+          leg: hyper-test-java.yml:test-musl:${{ matrix.rid }}
+
+
+      # The core, from hyper-core.yml's musl leg; the JNI shim is built beside it below.
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        id: java_6
+        if: ${{ !cancelled() && steps.core_ready.outcome == 'success' && (inputs.java && inputs.mode != 'pr') && !contains(format('{0} {1} {2}', steps.java_3.outcome, steps.java_4.outcome, steps.java_companions.outcome), 'failure') }}
+        with:
+          name: native-${{ matrix.rid }}
+          path: out-musl
+
+      # The JNI shim for this RID, built in Alpine by the same script that builds the core
+      # there, held to the same NEEDED gate, uploaded and attested as `jni-<rid>`. `core:
+      # "false"`: the core is the artifact above, and this job must not produce a second.
+      - name: Build, upload and attest the JNI shim
+        id: java_7
+        if: ${{ !cancelled() && steps.core_ready.outcome == 'success' && (inputs.java && inputs.mode != 'pr') && !contains(format('{0} {1} {2} {3}', steps.java_3.outcome, steps.java_4.outcome, steps.java_companions.outcome, steps.java_6.outcome), 'failure') && (inputs.java_jni) }}
+        uses: ./.hyperforge/.github/actions/musl-native
+        with:
+          crate: ${{ inputs.crate }}
+          rid: ${{ matrix.rid }}
+          core: "false"
+          jni: "true"
+          attest: ${{ inputs.attest_native && github.event.inputs.purpose == 'release' }}
+
+
+      # The suite copies the floor JDK out of its own Alpine image, so the floor runs on musl
+      # too; only the shim and the core are on the classpath, and the smoke program runs as well.
+      - name: Java (JNI) on Alpine (JDK 21 and 25, plus the smoke program)
+        id: java_8
+        if: ${{ !cancelled() && steps.core_ready.outcome == 'success' && (inputs.java && inputs.mode != 'pr') && !contains(format('{0} {1} {2} {3} {4}', steps.java_3.outcome, steps.java_4.outcome, steps.java_companions.outcome, steps.java_6.outcome, steps.java_7.outcome), 'failure') && (inputs.java_jni) }}
+        uses: ./.hyperforge/.github/actions/musl-suite
+        with:
+          binding: java-jni
+          crate: ${{ inputs.crate }}
+          rid: ${{ matrix.rid }}
+          image: eclipse-temurin:${{ inputs.jdk_version }}-jdk-alpine
+          jdk_floor_version: ${{ inputs.jdk_floor_version }}
+
+
+      - name: Java on Alpine (FFM suite + smoke program)
+        id: java_9
+        if: ${{ !cancelled() && steps.core_ready.outcome == 'success' && (inputs.java && inputs.mode != 'pr') && !contains(format('{0} {1} {2} {3} {4} {5}', steps.java_3.outcome, steps.java_4.outcome, steps.java_companions.outcome, steps.java_6.outcome, steps.java_7.outcome, steps.java_8.outcome), 'failure') && (!inputs.java_jni) }}
+        uses: ./.hyperforge/.github/actions/musl-suite
+        with:
+          binding: java
+          crate: ${{ inputs.crate }}
+          rid: ${{ matrix.rid }}
+          image: eclipse-temurin:${{ inputs.jdk_version }}-jdk-alpine
+
+      # ---- hyper-test-typescript.yml: test-musl ----
+      # The pinned companion (companion-pins): nothing without a `companions` block in hyper.json,
+      # the release guard alone in a release dispatch, and otherwise the Cargo patch and the npm
+      # wiring on the host (HyperCast packed with this rid's musl addon), proven, which
+      # suite-musl.sh's containers then rewire with /work paths and prove inside (companion_cargo,
+      # companion_npm). The host's cargo and Bun come first: the wiring runs them.
+      - uses: dtolnay/rust-toolchain@b725eda525362e7cf34af9a7243cac1e3f01a7ec # stable
+        id: typescript_3
+        if: ${{ !cancelled() && steps.core_ready.outcome == 'success' && (inputs.node && inputs.mode != 'pr') }}
+
+      - uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7.1.0
+        id: typescript_4
+        if: ${{ !cancelled() && steps.core_ready.outcome == 'success' && (inputs.node && inputs.mode != 'pr') && !contains(format('{0}', steps.typescript_3.outcome), 'failure') }}
+        with:
+          node-version: ${{ inputs.node_version }}
+
+      - uses: oven-sh/setup-bun@0c5077e51419868618aeaa5fe8019c62421857d6 # v2.2.0
+        id: typescript_5
+        if: ${{ !cancelled() && steps.core_ready.outcome == 'success' && (inputs.node && inputs.mode != 'pr') && !contains(format('{0} {1}', steps.typescript_3.outcome, steps.typescript_4.outcome), 'failure') }}
+        with:
+          bun-version: ${{ inputs.bun_version }}
+
+      - name: Fetch the companions
+        id: typescript_6
+        if: ${{ !cancelled() && steps.core_ready.outcome == 'success' && (inputs.node && inputs.mode != 'pr') && !contains(format('{0} {1} {2}', steps.typescript_3.outcome, steps.typescript_4.outcome, steps.typescript_5.outcome), 'failure') }}
+        uses: ./.hyperforge/.github/actions/fetch-companions
+        with:
+          leg: hyper-test-typescript.yml:test-musl:${{ matrix.rid }}
+
+
+      # The core: suite-musl.sh requires it beside the suite, and the addon's cross-backend
+      # checks load nothing else.
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        id: typescript_7
+        if: ${{ !cancelled() && steps.core_ready.outcome == 'success' && (inputs.node && inputs.mode != 'pr') && !contains(format('{0} {1} {2} {3}', steps.typescript_3.outcome, steps.typescript_4.outcome, steps.typescript_5.outcome, steps.typescript_6.outcome), 'failure') }}
+        with:
+          name: native-${{ matrix.rid }}
+          path: out-musl
+
+      # Builds the TypeScript addon in Node's Alpine image, runs the suite there and again on
+      # Bun's, and leaves the .node in out-musl for the upload below — see suite-musl.sh.
+      - name: Node on Alpine (the napi-rs addon, then Bun on the same addon)
+        id: typescript_node_musl
+        if: ${{ !cancelled() && steps.core_ready.outcome == 'success' && (inputs.node && inputs.mode != 'pr') && !contains(format('{0} {1} {2} {3} {4}', steps.typescript_3.outcome, steps.typescript_4.outcome, steps.typescript_5.outcome, steps.typescript_6.outcome, steps.typescript_7.outcome), 'failure') }}
+        uses: ./.hyperforge/.github/actions/musl-suite
+        with:
+          binding: node
+          crate: ${{ inputs.crate }}
+          rid: ${{ matrix.rid }}
+          image: node:${{ inputs.node_version }}-alpine
+
+
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        id: typescript_9
+        if: ${{ !cancelled() && steps.core_ready.outcome == 'success' && (inputs.node && inputs.mode != 'pr') && !contains(format('{0} {1} {2} {3} {4} {5}', steps.typescript_3.outcome, steps.typescript_4.outcome, steps.typescript_5.outcome, steps.typescript_6.outcome, steps.typescript_7.outcome, steps.typescript_node_musl.outcome), 'failure') }}
+        with:
+          name: node-${{ matrix.rid }}
+          path: out-musl/*.node
+          if-no-files-found: error
+
+
+      - name: Attest the TypeScript addon's build provenance
+        id: typescript_10
+        if: ${{ !cancelled() && steps.core_ready.outcome == 'success' && (inputs.node && inputs.mode != 'pr') && !contains(format('{0} {1} {2} {3} {4} {5} {6}', steps.typescript_3.outcome, steps.typescript_4.outcome, steps.typescript_5.outcome, steps.typescript_6.outcome, steps.typescript_7.outcome, steps.typescript_node_musl.outcome, steps.typescript_9.outcome), 'failure') && (inputs.node && inputs.attest_native && github.event.inputs.purpose == 'release') }}
+        uses: actions/attest-build-provenance@4d101475d8b20a2381f78447822ac1eab6504dd8 # v4.2.2
+        with:
+          subject-path: out-musl/*.node
+
+
+      # The floors are a list (every Node major `engines` still admits), so this is a loop over
+      # the same script the action runs rather than one action call per version. Each run builds
+      # and tests in that Node's image. After the upload, so the addon a floor run leaves in
+      # out-musl is never the one shipped.
+      - name: Node on Alpine — the declared floors
+        id: typescript_11
+        if: ${{ !cancelled() && steps.core_ready.outcome == 'success' && (inputs.node && inputs.mode != 'pr') && !contains(format('{0} {1} {2} {3} {4} {5} {6} {7}', steps.typescript_3.outcome, steps.typescript_4.outcome, steps.typescript_5.outcome, steps.typescript_6.outcome, steps.typescript_7.outcome, steps.typescript_node_musl.outcome, steps.typescript_9.outcome, steps.typescript_10.outcome), 'failure') && (inputs.node_floor_versions != '') }}
+        env:
+          NODE_FLOOR_VERSIONS: ${{ inputs.node_floor_versions }}
+          NODE_VERSION: ${{ inputs.node_version }}
+          CRATE: ${{ inputs.crate }}
+          RID: ${{ matrix.rid }}
+        run: |
+          set -uo pipefail
+          failed=()
+          for version in $NODE_FLOOR_VERSIONS; do
+            [ "$version" = "$NODE_VERSION" ] && continue
+            echo "::group::node $version on Alpine — $RID"
+            SUITE_IMAGE="node:$version-alpine" .hyperforge/.github/actions/musl-suite/suite-musl.sh node "$CRATE" "$RID" . out-musl || failed+=("$version")
+            echo "::endgroup::"
+          done
+          # Every floor runs and reports; the step fails after the loop if any did.
+          if [ "${#failed[@]}" -gt 0 ]; then
+            echo "::error::the Node suite failed on Alpine for node ${failed[*]}"
+            exit 1
+          fi
+
+      # ---- hyper-test-python.yml: test-musl ----
+      # The host's wiring runs cargo (cargo update) before the containers copy the lock.
+      - uses: dtolnay/rust-toolchain@b725eda525362e7cf34af9a7243cac1e3f01a7ec # stable
+        id: python_3
+        if: ${{ !cancelled() && steps.core_ready.outcome == 'success' && (inputs.pyo3 && inputs.mode != 'pr') }}
+
+      # The pinned companion (companion-pins): the Cargo patch on the host, and the requirement
+      # rewritten to the pin's version. No interpreter here runs the consumer (none), so the
+      # musllinux wheel is installed and proven inside each Alpine container (suite-musl.sh,
+      # companion_python), where the build container takes the patch too (companion_cargo).
+      - name: Fetch the companions
+        id: python_4
+        if: ${{ !cancelled() && steps.core_ready.outcome == 'success' && (inputs.pyo3 && inputs.mode != 'pr') && !contains(format('{0}', steps.python_3.outcome), 'failure') }}
+        uses: ./.hyperforge/.github/actions/fetch-companions
+        env:
+          HYPER_COMPANION_PYTHON: none
+        with:
+          leg: hyper-test-python.yml:test-musl:${{ matrix.rid }}
+
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        id: python_5
+        if: ${{ !cancelled() && steps.core_ready.outcome == 'success' && (inputs.pyo3 && inputs.mode != 'pr') && !contains(format('{0} {1}', steps.python_3.outcome, steps.python_4.outcome), 'failure') }}
+        with:
+          name: native-${{ matrix.rid }}
+          path: out-musl
+
+      # Builds a musllinux wheel the way the release does, then installs it on a bare image
+      # with no compiler and no libgcc — see suite-musl.sh.
+      - name: Python on Alpine (musllinux wheel on a bare image)
+        id: python_6
+        if: ${{ !cancelled() && steps.core_ready.outcome == 'success' && (inputs.pyo3 && inputs.mode != 'pr') && !contains(format('{0} {1} {2}', steps.python_3.outcome, steps.python_4.outcome, steps.python_5.outcome), 'failure') }}
+        uses: ./.hyperforge/.github/actions/musl-suite
+        with:
+          binding: python
+          crate: ${{ inputs.crate }}
+          rid: ${{ matrix.rid }}
+          image: python:${{ inputs.python_version }}-alpine
+
+
+      - name: Python on Alpine — the declared floor
+        id: python_7
+        if: ${{ !cancelled() && steps.core_ready.outcome == 'success' && (inputs.pyo3 && inputs.mode != 'pr') && !contains(format('{0} {1} {2} {3}', steps.python_3.outcome, steps.python_4.outcome, steps.python_5.outcome, steps.python_6.outcome), 'failure') && (inputs.python_floor_version != '' && inputs.python_floor_version != inputs.python_version) }}
+        uses: ./.hyperforge/.github/actions/musl-suite
+        with:
+          binding: python
+          crate: ${{ inputs.crate }}
+          rid: ${{ matrix.rid }}
+          image: python:${{ inputs.python_floor_version }}-alpine
+
+      # ---- hyper-test-csharp.yml: test-musl ----
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        id: csharp_3
+        if: ${{ !cancelled() && steps.core_ready.outcome == 'success' && (inputs.csharp && inputs.mode != 'pr') }}
+        with:
+          name: native-${{ matrix.rid }}
+          path: out-musl
+
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        id: csharp_4
+        if: ${{ !cancelled() && steps.core_ready.outcome == 'success' && (inputs.csharp && inputs.mode != 'pr') && !contains(format('{0}', steps.csharp_3.outcome), 'failure') }}
+        with:
+          name: static-libs
+          path: .
+
+      # The runner's SDK, for the fetch's wiring (dotnet pack, with this RID's musl natives); the
+      # Alpine suite has its own.
+      - uses: actions/setup-dotnet@0f4a354dd5547a28c70b7853dbd95d5b67886e73 # v6.1.0
+        id: csharp_5
+        if: ${{ !cancelled() && steps.core_ready.outcome == 'success' && (inputs.csharp && inputs.mode != 'pr') && !contains(format('{0} {1}', steps.csharp_3.outcome, steps.csharp_4.outcome), 'failure') }}
+        with:
+          global-json-file: global.json
+
+
+      # The pinned companion (companion-pins): nothing without a `companions` block in hyper.json,
+      # the release guard alone in a release dispatch, and otherwise the pin packed into the
+      # job-local feed, which the Alpine suite copies, maps in its own nuget.config and proves
+      # after each restore (suite-musl.sh's companion_csharp).
+      - name: Fetch the companions
+        id: csharp_companions
+        if: ${{ !cancelled() && steps.core_ready.outcome == 'success' && (inputs.csharp && inputs.mode != 'pr') && !contains(format('{0} {1} {2}', steps.csharp_3.outcome, steps.csharp_4.outcome, steps.csharp_5.outcome), 'failure') }}
+        uses: ./.hyperforge/.github/actions/fetch-companions
+        with:
+          leg: hyper-test-csharp.yml:test-musl:${{ matrix.rid }}
+
+
+      # The major.minor of the caller's global.json SDK -> 11.0-alpine-aot. The `-aot` variant
+      # carries the clang and linker Native AOT needs; a channel's rc and GA builds are both served
+      # under the bare major.minor tag, and global.json's latestFeature roll-forward takes it.
+      - name: Resolve the Alpine image that follows the caller's SDK
+        id: csharp_images
+        if: ${{ !cancelled() && steps.core_ready.outcome == 'success' && (inputs.csharp && inputs.mode != 'pr') && !contains(format('{0} {1} {2} {3}', steps.csharp_3.outcome, steps.csharp_4.outcome, steps.csharp_5.outcome, steps.csharp_companions.outcome), 'failure') }}
+        run: |
+          set -euo pipefail
+          echo "dotnet=mcr.microsoft.com/dotnet/sdk:$(jq -r .sdk.version global.json | cut -d. -f1,2)-alpine-aot" >> "$GITHUB_OUTPUT"
+
+
+      - name: C# on Alpine (suite + Native AOT)
+        id: csharp_8
+        if: ${{ !cancelled() && steps.core_ready.outcome == 'success' && (inputs.csharp && inputs.mode != 'pr') && !contains(format('{0} {1} {2} {3} {4}', steps.csharp_3.outcome, steps.csharp_4.outcome, steps.csharp_5.outcome, steps.csharp_companions.outcome, steps.csharp_images.outcome), 'failure') && (inputs.csharp_runtimes_dir != '') }}
+        uses: ./.hyperforge/.github/actions/musl-suite
+        with:
+          binding: csharp
+          crate: ${{ inputs.crate }}
+          rid: ${{ matrix.rid }}
+          image: ${{ steps.csharp_images.outputs.dotnet }}
+          csharp_test_project: ${{ inputs.csharp_test_project }}
+          csharp_aot_project: ${{ inputs.csharp_aot_project }}
+          csharp_aot_frameworks: ${{ inputs.csharp_aot_frameworks }}
+          csharp_extra_runtime: ${{ inputs.csharp_extra_runtime }}
+          csharp_runtimes_dir: ${{ inputs.csharp_runtimes_dir }}
+
+      # ---- hyper-test-ruby.yml: test-musl ----
+
+      # The runner's own toolchain, for the fetch's wiring (cargo update here); the Alpine
+      # build has its own.
+      - uses: dtolnay/rust-toolchain@b725eda525362e7cf34af9a7243cac1e3f01a7ec # stable
+        id: ruby_3
+        if: ${{ !cancelled() && steps.core_ready.outcome == 'success' && (inputs.ruby && inputs.mode != 'pr') }}
+
+
+      # The pinned companion (companion-pins): nothing without a `companions` block in hyper.json,
+      # the release guard alone in a release dispatch, and otherwise the Cargo patch, proven on the
+      # runner, and again inside the Alpine Magnus build (build-magnus-musl.sh), and the Ruby
+      # wiring, this rid's musl binaries placed in the pin: each Alpine suite puts the pin on
+      # RUBYLIB and proves what its Ruby loads before rspec (companion_ruby).
+      - name: Fetch the companions
+        id: ruby_4
+        if: ${{ !cancelled() && steps.core_ready.outcome == 'success' && (inputs.ruby && inputs.mode != 'pr') && !contains(format('{0}', steps.ruby_3.outcome), 'failure') }}
+        uses: ./.hyperforge/.github/actions/fetch-companions
+        with:
+          leg: hyper-test-ruby.yml:test-musl:${{ matrix.rid }}
+
+
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        id: ruby_5
+        if: ${{ !cancelled() && steps.core_ready.outcome == 'success' && (inputs.ruby && inputs.mode != 'pr') && !contains(format('{0} {1}', steps.ruby_3.outcome, steps.ruby_4.outcome), 'failure') }}
+        with:
+          name: native-${{ matrix.rid }}
+          path: out-musl
+
+      # Compat ABI first and primary last, as on the matrix legs. Each builds in its Ruby's
+      # Alpine image and runs the suite on a bare copy of it — see build-magnus-musl.sh.
+      - name: Ruby (Magnus) on Alpine — compat ABI
+        id: ruby_6
+        if: ${{ !cancelled() && steps.core_ready.outcome == 'success' && (inputs.ruby && inputs.mode != 'pr') && !contains(format('{0} {1} {2}', steps.ruby_3.outcome, steps.ruby_4.outcome, steps.ruby_5.outcome), 'failure') && (inputs.magnus && inputs.ruby_compat_version != '' && inputs.mode != 'pr') }}
+        uses: ./.hyperforge/.github/actions/ruby-magnus-musl
+        with:
+          ruby-version: ${{ inputs.ruby_compat_version }}
+          crate: ${{ inputs.crate }}
+          rid: ${{ matrix.rid }}
+          attest: ${{ inputs.attest_native && github.event.inputs.purpose == 'release' }}
+
+
+      - name: Ruby (Magnus) on Alpine — primary ABI
+        id: ruby_7
+        if: ${{ !cancelled() && steps.core_ready.outcome == 'success' && (inputs.ruby && inputs.mode != 'pr') && !contains(format('{0} {1} {2} {3}', steps.ruby_3.outcome, steps.ruby_4.outcome, steps.ruby_5.outcome, steps.ruby_6.outcome), 'failure') && (inputs.magnus) }}
+        uses: ./.hyperforge/.github/actions/ruby-magnus-musl
+        with:
+          ruby-version: ${{ inputs.ruby_version }}
+          crate: ${{ inputs.crate }}
+          rid: ${{ matrix.rid }}
+          attest: ${{ inputs.attest_native && github.event.inputs.purpose == 'release' }}
+
+
+      - name: Ruby on Alpine (Fiddle)
+        id: ruby_8
+        if: ${{ !cancelled() && steps.core_ready.outcome == 'success' && (inputs.ruby && inputs.mode != 'pr') && !contains(format('{0} {1} {2} {3} {4}', steps.ruby_3.outcome, steps.ruby_4.outcome, steps.ruby_5.outcome, steps.ruby_6.outcome, steps.ruby_7.outcome), 'failure') }}
+        uses: ./.hyperforge/.github/actions/musl-suite
+        with:
+          binding: ruby
+          crate: ${{ inputs.crate }}
+          rid: ${{ matrix.rid }}
+          image: ruby:${{ inputs.ruby_version }}-alpine
+
+
+      - name: Ruby on Alpine (Fiddle) — the declared floor
+        id: ruby_9
+        if: ${{ !cancelled() && steps.core_ready.outcome == 'success' && (inputs.ruby && inputs.mode != 'pr') && !contains(format('{0} {1} {2} {3} {4} {5}', steps.ruby_3.outcome, steps.ruby_4.outcome, steps.ruby_5.outcome, steps.ruby_6.outcome, steps.ruby_7.outcome, steps.ruby_8.outcome), 'failure') && (inputs.ruby_floor_version != '' && inputs.ruby_floor_version != inputs.ruby_version) }}
+        uses: ./.hyperforge/.github/actions/musl-suite
+        with:
+          binding: ruby
+          crate: ${{ inputs.crate }}
+          rid: ${{ matrix.rid }}
+          image: ruby:${{ inputs.ruby_floor_version }}-alpine
+
+      # ---- hyper-build-wheels.yml: build-wheels ----
+
+      - uses: dtolnay/rust-toolchain@b725eda525362e7cf34af9a7243cac1e3f01a7ec # stable
+        id: wheels_3
+        env:
+          CRATE: ${{ inputs.crate }}
+          RID: ${{ matrix.rid }}
+          GIL_PYTHON: ${{ inputs.python_version }}
+          FT_PYTHON: ${{ inputs.wheels_python_freethreaded_version }}
+          ABI3T_PYTHON: ${{ inputs.python_abi3t_version }}
+        if: ${{ !cancelled() && steps.core_ready.outcome == 'success' && (inputs.mode != 'pr' && inputs.native_wheels) }}
+        with:
+          targets: ${{ matrix.rid == 'osx-x64' && 'x86_64-apple-darwin' || '' }}
+
+
+      # The hosted arm64 images ship with Rosetta 2; this is for the day one does not.
+      - name: Make sure Rosetta 2 is there for the x64 Python
+        id: wheels_4
+        env:
+          CRATE: ${{ inputs.crate }}
+          RID: ${{ matrix.rid }}
+          GIL_PYTHON: ${{ inputs.python_version }}
+          FT_PYTHON: ${{ inputs.wheels_python_freethreaded_version }}
+          ABI3T_PYTHON: ${{ inputs.python_abi3t_version }}
+        if: ${{ !cancelled() && steps.core_ready.outcome == 'success' && (inputs.mode != 'pr' && inputs.native_wheels) && !contains(format('{0}', steps.wheels_3.outcome), 'failure') && (matrix.rid == 'osx-x64') }}
+        shell: bash -e {0}
+        run: |
+          set -euo pipefail
+          if ! arch -x86_64 /usr/bin/true 2>/dev/null; then
+            softwareupdate --install-rosetta --agree-to-license
+          fi
+          arch -x86_64 /usr/bin/true
+
+
+      # Every interpreter a wheel is built with or installed on. The musl legs need none of
+      # them: maturin builds those in its own image, and the wheels are installed in
+      # containers. `architecture` is empty on every row but osx-x64, which setup-python
+      # reads as the runner's own. Only the last one, the GIL CPython, goes on PATH; the
+      # others are reached by the paths they report.
+      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
+        id: wheels_ft-python
+        env:
+          CRATE: ${{ inputs.crate }}
+          RID: ${{ matrix.rid }}
+          GIL_PYTHON: ${{ inputs.python_version }}
+          FT_PYTHON: ${{ inputs.wheels_python_freethreaded_version }}
+          ABI3T_PYTHON: ${{ inputs.python_abi3t_version }}
+        if: ${{ !cancelled() && steps.core_ready.outcome == 'success' && (inputs.mode != 'pr' && inputs.native_wheels) && !contains(format('{0} {1}', steps.wheels_3.outcome, steps.wheels_4.outcome), 'failure') && (inputs.wheels_python_freethreaded_version != '' && !startsWith(matrix.rid, 'linux-musl-')) }}
+        with:
+          python-version: ${{ inputs.wheels_python_freethreaded_version }}
+          architecture: ${{ matrix.python_arch }}
+          update-environment: false
+
+
+      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
+        id: wheels_abi3t-python
+        env:
+          CRATE: ${{ inputs.crate }}
+          RID: ${{ matrix.rid }}
+          GIL_PYTHON: ${{ inputs.python_version }}
+          FT_PYTHON: ${{ inputs.wheels_python_freethreaded_version }}
+          ABI3T_PYTHON: ${{ inputs.python_abi3t_version }}
+        if: ${{ !cancelled() && steps.core_ready.outcome == 'success' && (inputs.mode != 'pr' && inputs.native_wheels) && !contains(format('{0} {1} {2}', steps.wheels_3.outcome, steps.wheels_4.outcome, steps.wheels_ft-python.outcome), 'failure') && (!startsWith(matrix.rid, 'linux-musl-')) }}
+        with:
+          python-version: ${{ inputs.python_abi3t_version }}
+          architecture: ${{ matrix.python_arch }}
+          update-environment: false
+
+
+      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
+        id: wheels_abi3t-ft-python
+        env:
+          CRATE: ${{ inputs.crate }}
+          RID: ${{ matrix.rid }}
+          GIL_PYTHON: ${{ inputs.python_version }}
+          FT_PYTHON: ${{ inputs.wheels_python_freethreaded_version }}
+          ABI3T_PYTHON: ${{ inputs.python_abi3t_version }}
+        if: ${{ !cancelled() && steps.core_ready.outcome == 'success' && (inputs.mode != 'pr' && inputs.native_wheels) && !contains(format('{0} {1} {2} {3}', steps.wheels_3.outcome, steps.wheels_4.outcome, steps.wheels_ft-python.outcome, steps.wheels_abi3t-python.outcome), 'failure') && (!startsWith(matrix.rid, 'linux-musl-')) }}
+        with:
+          python-version: ${{ inputs.python_abi3t_version }}t
+          architecture: ${{ matrix.python_arch }}
+          update-environment: false
+
+
+      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
+        id: wheels_gil-python
+        env:
+          CRATE: ${{ inputs.crate }}
+          RID: ${{ matrix.rid }}
+          GIL_PYTHON: ${{ inputs.python_version }}
+          FT_PYTHON: ${{ inputs.wheels_python_freethreaded_version }}
+          ABI3T_PYTHON: ${{ inputs.python_abi3t_version }}
+        if: ${{ !cancelled() && steps.core_ready.outcome == 'success' && (inputs.mode != 'pr' && inputs.native_wheels) && !contains(format('{0} {1} {2} {3} {4}', steps.wheels_3.outcome, steps.wheels_4.outcome, steps.wheels_ft-python.outcome, steps.wheels_abi3t-python.outcome, steps.wheels_abi3t-ft-python.outcome), 'failure') }}
+        with:
+          python-version: ${{ inputs.python_version }}
+          architecture: ${{ matrix.python_arch }}
+
+
+      # The pinned companion (companion-pins): nothing without a `companions` block in
+      # hyper.json, the release guard alone in a release dispatch, and otherwise the Cargo
+      # patch, proven (on Linux maturin builds in its own image, where before-script-linux
+      # below writes and proves it again), and the requirement rewritten to the pin's version,
+      # which each wheel built below then carries. Every interpreter a wheel is installed on
+      # takes the pinned wheel pip chooses for it, and proves it, in the install step: none
+      # here, since osx-x64's runs under Rosetta and the musl ones in containers.
+      - name: Fetch the companions
+        id: wheels_companions
+        if: ${{ !cancelled() && steps.core_ready.outcome == 'success' && (inputs.mode != 'pr' && inputs.native_wheels) && !contains(format('{0} {1} {2} {3} {4} {5}', steps.wheels_3.outcome, steps.wheels_4.outcome, steps.wheels_ft-python.outcome, steps.wheels_abi3t-python.outcome, steps.wheels_abi3t-ft-python.outcome, steps.wheels_gil-python.outcome), 'failure') }}
+        uses: ./.hyperforge/.github/actions/fetch-companions
+        env:
+          CRATE: ${{ inputs.crate }}
+          RID: ${{ matrix.rid }}
+          GIL_PYTHON: ${{ inputs.python_version }}
+          FT_PYTHON: ${{ inputs.wheels_python_freethreaded_version }}
+          ABI3T_PYTHON: ${{ inputs.python_abi3t_version }}
+          HYPER_COMPANION_PYTHON: none
+        with:
+          leg: hyper-build-wheels.yml:build-wheels:${{ matrix.rid }}
+
+
+      # Two maturin runs, not one with every interpreter: given an abi3t-capable one beside
+      # the GIL CPython, maturin builds abi3t once and makes the GIL wheel version-specific
+      # (cp314-cp314), which loses the abi3 wheel 3.11-3.13 install. On Linux maturin runs in
+      # its own image, where the runner's interpreters don't exist, so they go by name: the
+      # manylinux image has them all under /opt/python, and in the musl cross image, which
+      # has none, maturin uses its own sysconfig for each.
+      - name: Choose the interpreters maturin builds with
+        id: wheels_interpreters
+        if: ${{ !cancelled() && steps.core_ready.outcome == 'success' && (inputs.mode != 'pr' && inputs.native_wheels) && !contains(format('{0} {1} {2} {3} {4} {5} {6}', steps.wheels_3.outcome, steps.wheels_4.outcome, steps.wheels_ft-python.outcome, steps.wheels_abi3t-python.outcome, steps.wheels_abi3t-ft-python.outcome, steps.wheels_gil-python.outcome, steps.wheels_companions.outcome), 'failure') }}
+        shell: bash
+        env:
+          CRATE: ${{ inputs.crate }}
+          RID: ${{ matrix.rid }}
+          GIL_PYTHON: ${{ inputs.python_version }}
+          FT_PYTHON: ${{ inputs.wheels_python_freethreaded_version }}
+          ABI3T_PYTHON: ${{ inputs.python_abi3t_version }}
+          GIL_PATH: ${{ steps.wheels_gil-python.outputs.python-path }}
+          FT_PATH: ${{ steps.wheels_ft-python.outputs.python-path }}
+          ABI3T_PATH: ${{ steps.wheels_abi3t-python.outputs.python-path }}
+        run: |
+          set -euo pipefail
+          if [[ "$RID" == linux-* ]]; then
+            abi3="python$GIL_PYTHON"
+            rest="${FT_PYTHON:+python$FT_PYTHON }python$ABI3T_PYTHON"
+          else
+            abi3="$GIL_PATH"
+            rest="${FT_PYTHON:+$FT_PATH }$ABI3T_PATH"
+          fi
+          echo "abi3=$abi3" >> "$GITHUB_OUTPUT"
+          echo "rest=$rest" >> "$GITHUB_OUTPUT"
+
+
+      - name: Build the abi3 wheel
+        id: wheels_11
+        env:
+          CRATE: ${{ inputs.crate }}
+          RID: ${{ matrix.rid }}
+          GIL_PYTHON: ${{ inputs.python_version }}
+          FT_PYTHON: ${{ inputs.wheels_python_freethreaded_version }}
+          ABI3T_PYTHON: ${{ inputs.python_abi3t_version }}
+        if: ${{ !cancelled() && steps.core_ready.outcome == 'success' && (inputs.mode != 'pr' && inputs.native_wheels) && !contains(format('{0} {1} {2} {3} {4} {5} {6} {7}', steps.wheels_3.outcome, steps.wheels_4.outcome, steps.wheels_ft-python.outcome, steps.wheels_abi3t-python.outcome, steps.wheels_abi3t-ft-python.outcome, steps.wheels_gil-python.outcome, steps.wheels_companions.outcome, steps.wheels_interpreters.outcome), 'failure') }}
+        uses: PyO3/maturin-action@e83996d129638aa358a18fbd1dfb82f0b0fb5d3b # v1.51.0
+        with:
+          working-directory: python
+          target: ${{ matrix.target }}
+          manylinux: ${{ matrix.manylinux != '' && matrix.manylinux || 'off' }}
+          args: --release --out dist -i ${{ steps.wheels_interpreters.outputs.abi3 }}
+          # The pinned companion inside maturin's image, which has a $CARGO_HOME of its own and
+          # mounts the checkout at its own path: the patch, and its proof before maturin builds
+          # (companion_container.sh). Nothing without .companions/env.
+          before-script-linux: |
+            . "$GITHUB_WORKSPACE/.hyperforge/.github/scripts/companion_container.sh"
+            companion_cargo "$GITHUB_WORKSPACE" "$GITHUB_WORKSPACE" "$GITHUB_WORKSPACE/rust"
+
+
+      - name: Build the free-threaded and abi3t wheels
+        id: wheels_12
+        env:
+          CRATE: ${{ inputs.crate }}
+          RID: ${{ matrix.rid }}
+          GIL_PYTHON: ${{ inputs.python_version }}
+          FT_PYTHON: ${{ inputs.wheels_python_freethreaded_version }}
+          ABI3T_PYTHON: ${{ inputs.python_abi3t_version }}
+        if: ${{ !cancelled() && steps.core_ready.outcome == 'success' && (inputs.mode != 'pr' && inputs.native_wheels) && !contains(format('{0} {1} {2} {3} {4} {5} {6} {7} {8}', steps.wheels_3.outcome, steps.wheels_4.outcome, steps.wheels_ft-python.outcome, steps.wheels_abi3t-python.outcome, steps.wheels_abi3t-ft-python.outcome, steps.wheels_gil-python.outcome, steps.wheels_companions.outcome, steps.wheels_interpreters.outcome, steps.wheels_11.outcome), 'failure') }}
+        uses: PyO3/maturin-action@e83996d129638aa358a18fbd1dfb82f0b0fb5d3b # v1.51.0
+        with:
+          working-directory: python
+          target: ${{ matrix.target }}
+          manylinux: ${{ matrix.manylinux != '' && matrix.manylinux || 'off' }}
+          args: --release --out dist -i ${{ steps.wheels_interpreters.outputs.rest }}
+          # The pinned companion inside maturin's image, which has a $CARGO_HOME of its own and
+          # mounts the checkout at its own path: the patch, and its proof before maturin builds
+          # (companion_container.sh). Nothing without .companions/env.
+          before-script-linux: |
+            . "$GITHUB_WORKSPACE/.hyperforge/.github/scripts/companion_container.sh"
+            companion_cargo "$GITHUB_WORKSPACE" "$GITHUB_WORKSPACE" "$GITHUB_WORKSPACE/rust"
+
+
+      # Each wheel itself — maturin's packaging, the bundled libraries, the tag pip selects
+      # it by — installed and imported on every interpreter it is for, before anything is
+      # attested or uploaded. hyper-test-python.yml tests the extension as a staged
+      # library; through 0.3.0 the wheels went to PyPI without being installed once. The
+      # check is small on purpose: the right backend loaded, the core inside reports the
+      # version in rust/Cargo.toml (also the version in the wheel's file name), and the GIL
+      # is off on a free-threaded interpreter after the import, which is the extension
+      # declaring it needs none (an extension that doesn't gets the GIL switched back on,
+      # with a RuntimeWarning, here an error). Each interpreter installs the wheel by its own
+      # path, so pip refuses it outright if its tags don't fit, and its dependencies come
+      # from PyPI: a package depending on another Hyper* one needs that one's free-threaded
+      # wheels published first. Each musl wheel must carry its own libgcc_s, and the abi3 one
+      # is installed on a bare Alpine image, where a wheel without it cannot import. The
+      # abi3t one goes on Alpine's 3.15 image, and the free-threaded installs run on the pypa
+      # musllinux image, since Alpine's python images have no free-threaded build.
+      - name: Install each wheel and call into it
+        id: wheels_13
+        if: ${{ !cancelled() && steps.core_ready.outcome == 'success' && (inputs.mode != 'pr' && inputs.native_wheels) && !contains(format('{0} {1} {2} {3} {4} {5} {6} {7} {8} {9}', steps.wheels_3.outcome, steps.wheels_4.outcome, steps.wheels_ft-python.outcome, steps.wheels_abi3t-python.outcome, steps.wheels_abi3t-ft-python.outcome, steps.wheels_gil-python.outcome, steps.wheels_companions.outcome, steps.wheels_interpreters.outcome, steps.wheels_11.outcome, steps.wheels_12.outcome), 'failure') }}
+        shell: bash
+        env:
+          CRATE: ${{ inputs.crate }}
+          RID: ${{ matrix.rid }}
+          GIL_PYTHON: ${{ inputs.python_version }}
+          FT_PYTHON: ${{ inputs.wheels_python_freethreaded_version }}
+          ABI3T_PYTHON: ${{ inputs.python_abi3t_version }}
+          COMPANIONS: ${{ steps.wheels_companions.outputs.active }}
+          FETCH_PYTHON: ${{ steps.wheels_companions.outputs.python }}
+        run: |
+          set -euo pipefail
+          want=$(sed -n 's/^version = "\(.*\)"/\1/p' rust/Cargo.toml | head -1)
+          abi3=$(ls python/dist/"$CRATE-$want"-cp311-abi3-*.whl)
+          abi3t=$(ls python/dist/"$CRATE-$want"-cp3*-abi3.abi3t-*.whl)
+          wheels=(python/dist/*.whl)
+          expected=2
+          if [[ -n "$FT_PYTHON" ]]; then
+            ft_tag="cp${FT_PYTHON%t}"; ft_tag="${ft_tag/./}"
+            ft=$(ls python/dist/"$CRATE-$want-$ft_tag-${ft_tag}t"-*.whl)
+            expected=3
+          fi
+          if [[ "${#wheels[@]}" -ne "$expected" ]]; then
+            echo "::error::Expected $expected wheels, found ${#wheels[@]}: ${wheels[*]}"
+            exit 1
+          fi
+          check() {
+            echo "import sys, $CRATE; assert $CRATE.native_version() == '$want', $CRATE.native_version(); assert getattr(sys, '_is_gil_enabled', lambda: True)() == $1, 'GIL enabled: ' + str(sys._is_gil_enabled()); print('$CRATE', $CRATE.native_version(), 'on', sys.version.split()[0], 'GIL', sys._is_gil_enabled())"
+          }
+          # A pinned companion: each interpreter takes the pinned wheel pip chooses for it from
+          # the staged ones, installed and proven before the consumer's (whose requirement is
+          # the pin's version, which that copy meets), and proven again after it. In a
+          # container, the Forge's own scripts run from the mounted checkout (companion_python).
+          forge=.hyperforge/.github/scripts
+          companion=""
+          if [[ "$COMPANIONS" == true ]]; then
+            companion='. /src/'"$forge"'/companion_container.sh && companion_python /src /src/'"$forge"' '
+          fi
+          if [[ "$RID" == linux-musl-* ]]; then
+            # $1 image, $2 a setup command or "", $3 the interpreter, $4 the install and check.
+            # Without a pin, the image runs "$2 && $4" alone; with one, $4 runs between the
+            # companion's install and its second proof, the checkout mounted for the Forge's
+            # scripts and the pinned files.
+            in_docker() {
+              if [[ -z "$companion" ]]; then
+                docker run --rm -v "$PWD/python/dist:/dist:ro" "$1" sh -euc "${2:+$2 && }$4"
+                return
+              fi
+              local script="${companion}$3 wire; { $4; }; ${companion}$3 origin"
+              [[ -n "$2" ]] && script="$2 && $script"
+              docker run --rm -e PIP_ROOT_USER_ACTION=ignore -v "$PWD:/src:ro" -v "$PWD/python/dist:/dist:ro" "$1" sh -euc "$script"
+            }
+            for wheel in "${wheels[@]}"; do
+              if ! python -m zipfile -l "$wheel" | grep "$CRATE.libs/libgcc_s-" >/dev/null; then
+                echo "::error::$wheel does not bundle libgcc_s"
+                exit 1
+              fi
+            done
+            # Only the GIL image is bare: from 3.15, Alpine's python image links the system
+            # mpdecimal, which brings libstdc++ and libgcc with it.
+            in_docker "python:$GIL_PYTHON-alpine" "" python3 "if ls /usr/lib/libgcc_s* >/dev/null 2>&1; then echo libgcc is installed, so this run proves nothing; exit 1; fi; pip install -q --root-user-action=ignore /dist/$(basename "$abi3") && python -W error::RuntimeWarning -c \"$(check True)\""
+            in_docker "python:$ABI3T_PYTHON-alpine" "" python3 "pip install -q --root-user-action=ignore /dist/$(basename "$abi3t") && python -W error::RuntimeWarning -c \"$(check True)\""
+            arch=x86_64; [[ "$RID" == *-arm64 ]] && arch=aarch64
+            pypa=quay.io/pypa/musllinux_1_2_$arch
+            pairs="${ABI3T_PYTHON}t:$(basename "$abi3t")"
+            [[ -n "$FT_PYTHON" ]] && pairs="$FT_PYTHON:$(basename "$ft") $pairs"
+            for pair in $pairs; do
+              v="${pair%%:*}"; v="${v%t}"; tag="cp${v/./}"
+              in_docker "$pypa" "/opt/python/$tag-${tag}t/bin/python -m venv /v" /v/bin/python "/v/bin/pip install -q /dist/${pair#*:} && /v/bin/python -W error::RuntimeWarning -c \"$(check False)\""
+            done
+          else
+            # The osx-x64 leg runs on an arm64 runner. setup-python's "x64" macOS build is
+            # the python.org installer, which is a universal binary, and a universal binary
+            # runs its arm64 slice there — where pip rightly refuses an x86_64 wheel ("not a
+            # supported wheel on this platform", the 0.4.0 releases' first run). `arch
+            # -x86_64` runs the Intel slice under Rosetta, which is the interpreter this
+            # wheel is for. A function, not an empty array: macOS ships bash 3.2, where
+            # expanding an empty array under `set -u` is an "unbound variable" error.
+            run() { "$@"; }
+            if [[ "$RID" == osx-x64 ]]; then run() { arch -x86_64 "$@"; }; fi
+            # With a pin: --force-reinstall reinstalls the wheel's dependencies too, from the
+            # index, which would replace the pinned companion; with --no-deps it reinstalls the
+            # wheel alone, and the plain install then finds the pin meeting its requirement.
+            under=""
+            if [[ "$RID" == osx-x64 ]]; then under="arch -x86_64 "; fi
+            on() {
+              local name=$1 py=$2 wheel=$3 gil=$4
+              run "$py" -c 'import platform, sys; print("'"$name"' interpreter:", platform.machine(), sys.version.split()[0])'
+              if [[ -n "$companion" ]]; then
+                "$FETCH_PYTHON" "$forge/companion_wire.py" python --root . --python "$under$py"
+                run "$py" -m pip install --quiet --force-reinstall --no-deps "$wheel"
+                run "$py" -m pip install --quiet "$wheel"
+                "$FETCH_PYTHON" "$forge/companion_origin.py" python --root . --python "$under$py"
+              else
+                run "$py" -m pip install --quiet --force-reinstall "$wheel"
+              fi
+              (cd "$RUNNER_TEMP" && run "$py" -W error::RuntimeWarning -c "$(check "$gil")")
+            }
+            on gil "${{ steps.wheels_gil-python.outputs.python-path }}" "$abi3" True
+            if [[ -n "$FT_PYTHON" ]]; then
+              on ft "${{ steps.wheels_ft-python.outputs.python-path }}" "$ft" False
+            fi
+            on abi3t "${{ steps.wheels_abi3t-python.outputs.python-path }}" "$abi3t" True
+            on abi3t-ft "${{ steps.wheels_abi3t-ft-python.outputs.python-path }}" "$abi3t" False
+          fi
+
+
+      # `pip download` hands a consumer a compiled extension module sealed inside the
+      # package rather than as a file of its own, so the wheel is what gets attested. A
+      # caller's release verifies this before it publishes, and a consumer can afterwards:
+      #
+      #     gh attestation verify <wheel> --repo <owner>/<repo> --signer-repo SkunkWerkx/.github
+      #
+      # --signer-repo because this step lives in the forge: Fulcio records the forge as the
+      # build signer and the calling repository as the source, and `--repo` alone asserts
+      # both are the caller. gh-action-pypi-publish's PEP 740 attestations are separate:
+      # they live on PyPI and are made at publish time, from the caller's own workflow.
+      - name: Attest wheel build provenance
+        id: wheels_14
+        env:
+          CRATE: ${{ inputs.crate }}
+          RID: ${{ matrix.rid }}
+          GIL_PYTHON: ${{ inputs.python_version }}
+          FT_PYTHON: ${{ inputs.wheels_python_freethreaded_version }}
+          ABI3T_PYTHON: ${{ inputs.python_abi3t_version }}
+        if: ${{ !cancelled() && steps.core_ready.outcome == 'success' && (inputs.mode != 'pr' && inputs.native_wheels) && !contains(format('{0} {1} {2} {3} {4} {5} {6} {7} {8} {9} {10}', steps.wheels_3.outcome, steps.wheels_4.outcome, steps.wheels_ft-python.outcome, steps.wheels_abi3t-python.outcome, steps.wheels_abi3t-ft-python.outcome, steps.wheels_gil-python.outcome, steps.wheels_companions.outcome, steps.wheels_interpreters.outcome, steps.wheels_11.outcome, steps.wheels_12.outcome, steps.wheels_13.outcome), 'failure') && (inputs.attest && github.event.inputs.purpose == 'release') }}
+        uses: actions/attest-build-provenance@4d101475d8b20a2381f78447822ac1eab6504dd8 # v4.2.2
+        with:
+          subject-path: python/dist/*.whl
+
+
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        id: wheels_15
+        env:
+          CRATE: ${{ inputs.crate }}
+          RID: ${{ matrix.rid }}
+          GIL_PYTHON: ${{ inputs.python_version }}
+          FT_PYTHON: ${{ inputs.wheels_python_freethreaded_version }}
+          ABI3T_PYTHON: ${{ inputs.python_abi3t_version }}
+        if: ${{ !cancelled() && steps.core_ready.outcome == 'success' && (inputs.mode != 'pr' && inputs.native_wheels) && !contains(format('{0} {1} {2} {3} {4} {5} {6} {7} {8} {9} {10} {11}', steps.wheels_3.outcome, steps.wheels_4.outcome, steps.wheels_ft-python.outcome, steps.wheels_abi3t-python.outcome, steps.wheels_abi3t-ft-python.outcome, steps.wheels_gil-python.outcome, steps.wheels_companions.outcome, steps.wheels_interpreters.outcome, steps.wheels_11.outcome, steps.wheels_12.outcome, steps.wheels_13.outcome, steps.wheels_14.outcome), 'failure') }}
+        with:
+          name: pypi-wheels-${{ matrix.rid }}
+          path: python/dist/*.whl
+          if-no-files-found: error
+
+      - name: Disk left
+        if: always()
+        run: df -h . || true
+
+  leg-osx-x64:
+    if: inputs.osx_x64 && inputs.mode != 'pr'
+    name: osx-x64
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - rid: "osx-x64"
+            os: "xcode-27"
+            target: "x86_64-apple-darwin"
+            manylinux: ""
+            python_arch: "x64"
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 60
+    defaults:
+      run:
+        shell: bash
+    steps:
+      # ---- hyper-core.yml: core-osx-x64 ----
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+
+
+      - name: Validate Forge workflow revision
+        shell: bash
+        env:
+          FORGE_WORKFLOW_SHA: ${{ job.workflow_sha }}
+        run: |
+          [[ "$FORGE_WORKFLOW_SHA" =~ ^[0-9a-f]{40}$ ]] || { echo "::error::Forge workflow revision must be a full immutable commit SHA"; exit 1; }
+
+
+      - name: Check out the executing Forge revision
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          repository: ${{ job.workflow_repository }}
+          ref: ${{ job.workflow_sha }}
+          path: .hyperforge
+          persist-credentials: false
+
+
+      - uses: dtolnay/rust-toolchain@b725eda525362e7cf34af9a7243cac1e3f01a7ec # stable
+        id: core_3
+        with:
+          targets: x86_64-apple-darwin
+
+
+      # The pinned companion (companion-pins): nothing without a `companions` block in
+      # hyper.json, the release guard alone in a release dispatch, and otherwise the Cargo
+      # patch, proven, before anything resolves the companion.
+      - name: Fetch the companions
+        id: core_companions
+        uses: ./.hyperforge/.github/actions/fetch-companions
+        with:
+          leg: hyper-core.yml:core-osx-x64:osx-x64
+
+
+      # The hosted arm64 images ship with Rosetta 2; this is for the day one does not, so
+      # the failure is "installing Rosetta" rather than a test binary that will not start.
+      - name: Make sure Rosetta 2 is there to run the x86_64 tests
+        id: core_5
+        shell: bash -e {0}
+        run: |
+          set -euo pipefail
+          if ! arch -x86_64 /usr/bin/true 2>/dev/null; then
+            softwareupdate --install-rosetta --agree-to-license
+          fi
+          arch -x86_64 /usr/bin/true
+
+
+      - name: Build native core for x86_64 (release)
+        id: core_6
+        working-directory: rust
+        shell: bash -e {0}
+        run: cargo cdylib --target x86_64-apple-darwin
+
+
+      # A cross-build that quietly produced the host's architecture would pass every test
+      # below and ship an arm64 library under an x64 name.
+      - name: The library is x86_64, and nothing else
+        id: core_7
+        shell: bash -e {0}
+        run: |
+          set -euo pipefail
+          archs="$(lipo -archs "rust/target/x86_64-apple-darwin/release/lib${{ inputs.crate }}.dylib")"
+          echo "architectures: $archs"
+          [ "$archs" = x86_64 ] || { echo "::error::expected an x86_64 library, got: $archs"; exit 1; }
+
+
+      - name: Run Rust test suite on x86_64, under Rosetta
+        id: core_8
+        working-directory: rust
+        shell: bash -e {0}
+        run: cargo test --release --target x86_64-apple-darwin
+
+
+      - name: Collect native artifact
+        id: core_native_lib
+        shell: bash -e {0}
+        run: |
+          mkdir -p out
+          cp "rust/target/x86_64-apple-darwin/release/lib${{ inputs.crate }}.dylib" "out/lib${{ inputs.crate }}.dylib"
+
+
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        id: core_10
+        with:
+          name: native-osx-x64
+          path: out/lib${{ inputs.crate }}.dylib
+
+
+      # Same attestation, for the same reason, as the matrix legs' libraries.
+      - name: Attest native build provenance
+        id: core_11
+        if: >-
+          inputs.attest_native && github.event.inputs.purpose == 'release'
+        uses: actions/attest-build-provenance@4d101475d8b20a2381f78447822ac1eab6504dd8 # v4.2.2
+        with:
+          subject-path: out/lib${{ inputs.crate }}.dylib
+
+
+      # The x86_64 static archive, for the C archive below; today's release leg builds none.
+      - name: Build this leg's static libraries
+        id: core_12
+        if: ${{ !cancelled() && steps.core_native_lib.conclusion == 'success' && inputs.static_libs }}
+        uses: ./.hyperforge/.github/actions/static-libs
+        with:
+          crate: ${{ inputs.crate }}
+          project: ${{ inputs.project }}
+          targets: x86_64-apple-darwin
+          upload: "false"
+
+
+      - name: Name this RID's library and the smoke script
+        id: core_names
+        shell: bash -e {0}
+        run: |
+          set -euo pipefail
+          python3 - osx-x64 >> "$GITHUB_OUTPUT" <<'PY'
+          import sys
+          sys.path.insert(0, '.hyperforge/.github/scripts')
+          import hyper_config
+          cfg = hyper_config.load('.')
+          print(f'lib={cfg.lib_name(sys.argv[1])}')
+          print(f'smoke={cfg.cdylib_smoke or ""}')
+          print('exports=' + ' '.join(sorted(cfg.core_exports())))
+          PY
+
+
+      - name: Check the cdylib exports
+        id: core_14
+        env:
+          LIB: ${{ steps.core_names.outputs.lib }}
+          WANT: ${{ steps.core_names.outputs.exports }}
+        shell: bash -e {0}
+        run: |
+          set -euo pipefail
+          lib="rust/target/x86_64-apple-darwin/release/$LIB"
+          exports=$(nm -gU "$lib" | awk '$2 == "T" {print $3}' | sed 's/^_//' | sort)
+          echo "$exports"
+          want=$(tr ' ' '\n' <<<"$WANT" | sort)
+          if [ "$exports" != "$want" ]; then
+            echo "::error::exports differ from the source's C ABI: $(diff <(echo "$want") <(echo "$exports") | grep '^[<>]' | tr '\n' ' ')"
+            exit 1
+          fi
+
+
+      # An x86_64 library loads only into an x86_64 process: the system python3 is
+      # universal, so it runs under Rosetta; a toolcache Python is arm64 only.
+      - name: Load it and call every export, under Rosetta
+        id: core_15
+        if: ${{ steps.core_names.outputs.smoke != '' }}
+        env:
+          LIB: ${{ steps.core_names.outputs.lib }}
+          SMOKE: ${{ steps.core_names.outputs.smoke }}
+        shell: bash -e {0}
+        run: arch -x86_64 /usr/bin/python3 -I "$SMOKE" "rust/target/x86_64-apple-darwin/release/$LIB" rust/Cargo.toml
+
+
+      - name: Install pkg-config
+        id: core_16
+        if: ${{ inputs.c_smoke && inputs.static_libs }}
+        shell: bash -e {0}
+        run: command -v pkg-config >/dev/null || brew install pkgconf
+
+
+      - name: The smoke takes the pinned companion
+        id: core_17
+        if: ${{ inputs.c_smoke && inputs.static_libs && steps.core_companions.outputs.active == 'true' }}
+        env:
+          FETCH_PYTHON: ${{ steps.core_companions.outputs.python }}
+        shell: bash -e {0}
+        run: '"$FETCH_PYTHON" .hyperforge/.github/scripts/companion_origin.py c --root . --installed --rid osx-x64'
+
+
+      - name: Smoke-test the C archive
+        id: core_18
+        if: ${{ inputs.c_smoke && inputs.static_libs }}
+        env:
+          CRATE: ${{ inputs.crate }}
+          PROJECT: ${{ inputs.project }}
+          LIB: ${{ steps.core_names.outputs.lib }}
+          SMOKE_CXX: "1"
+          SMOKE_ARCH: x86_64
+        shell: bash -e {0}
+        run: |
+          set -euo pipefail
+          static="csharp/$PROJECT/staticlibs/osx-x64/lib$CRATE.a"
+          [ -f "$static" ] || { echo "::error::no static archive at $static (csharp/$PROJECT must exist for the static-libs composite to place one)"; exit 1; }
+          version=$(sed -n 's/^version = "\(.*\)"/\1/p' rust/Cargo.toml | head -n 1)
+          tree=$(python3 .hyperforge/.github/scripts/c_package.py assemble --rid osx-x64 --out c-archive \
+                   --static "$static" --shared "rust/target/x86_64-apple-darwin/release/$LIB")
+          c/smoke/run.sh "$tree" "$version"
+
+      # Every step below waits on this one: without the core no binding has anything to load.
+      - name: The core stands
+        id: core_ready
+        run: echo "the core built and passed on ${{ matrix.rid }}"
+
+      # ---- hyper-test-java.yml: test-osx-x64 ----
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        id: java_3
+        if: ${{ !cancelled() && steps.core_ready.outcome == 'success' && (inputs.java && inputs.java_jni && inputs.mode != 'pr') }}
+        with:
+          name: native-osx-x64
+          path: out
+
+      - uses: dtolnay/rust-toolchain@b725eda525362e7cf34af9a7243cac1e3f01a7ec # stable
+        id: java_4
+        if: ${{ !cancelled() && steps.core_ready.outcome == 'success' && (inputs.java && inputs.java_jni && inputs.mode != 'pr') && !contains(format('{0}', steps.java_3.outcome), 'failure') }}
+        with:
+          targets: x86_64-apple-darwin
+
+
+      # The x64 JDKs, before the fetch: its Java wiring runs the pin's own Gradle.
+      - uses: actions/setup-java@d1374f8ac74474200d16ef8ecee22c7ae7a51880 # v6.3.0
+        id: java_jdk_floor
+        if: ${{ !cancelled() && steps.core_ready.outcome == 'success' && (inputs.java && inputs.java_jni && inputs.mode != 'pr') && !contains(format('{0} {1}', steps.java_3.outcome, steps.java_4.outcome), 'failure') }}
+        with:
+          distribution: temurin
+          java-version: ${{ inputs.jdk_floor_version }}
+          architecture: x64
+
+
+      - uses: actions/setup-java@d1374f8ac74474200d16ef8ecee22c7ae7a51880 # v6.3.0
+        id: java_6
+        if: ${{ !cancelled() && steps.core_ready.outcome == 'success' && (inputs.java && inputs.java_jni && inputs.mode != 'pr') && !contains(format('{0} {1} {2}', steps.java_3.outcome, steps.java_4.outcome, steps.java_jdk_floor.outcome), 'failure') }}
+        with:
+          distribution: temurin
+          java-version: ${{ inputs.jdk_version }}
+          architecture: x64
+
+
+      # The pinned companion (companion-pins): nothing without a `companions` block in hyper.json,
+      # the release guard alone in a release dispatch, and otherwise the Cargo patch, proven, before
+      # the JNI library is cross-built, and the pin published (with the osx-x64 natives) into the
+      # job-local Maven repository the init script it writes serves; the suite proves it below.
+      - name: Fetch the companions
+        id: java_companions
+        if: ${{ !cancelled() && steps.core_ready.outcome == 'success' && (inputs.java && inputs.java_jni && inputs.mode != 'pr') && !contains(format('{0} {1} {2} {3}', steps.java_3.outcome, steps.java_4.outcome, steps.java_jdk_floor.outcome, steps.java_6.outcome), 'failure') }}
+        uses: ./.hyperforge/.github/actions/fetch-companions
+        with:
+          leg: hyper-test-java.yml:test-osx-x64:osx-x64
+
+
+      # The JNI shim for this RID, cross-built like the core, then the suites on an x64 JDK
+      # under Rosetta: the primary and the floor. The same steps the matrix legs run, so the
+      # osx-x64 jar entries are tested, not just built.
+      - name: Cross-build the JNI library for x86_64
+        id: java_8
+        if: ${{ !cancelled() && steps.core_ready.outcome == 'success' && (inputs.java && inputs.java_jni && inputs.mode != 'pr') && !contains(format('{0} {1} {2} {3} {4}', steps.java_3.outcome, steps.java_4.outcome, steps.java_jdk_floor.outcome, steps.java_6.outcome, steps.java_companions.outcome), 'failure') }}
+        working-directory: java/jni
+        run: |
+          set -euo pipefail
+          cargo build --release --locked --lib --target x86_64-apple-darwin
+          archs="$(lipo -archs "target/x86_64-apple-darwin/release/lib${{ inputs.crate }}_jni.dylib")"
+          echo "architectures: $archs"
+          [ "$archs" = x86_64 ] || { echo "::error::expected an x86_64 JNI library, got: $archs"; exit 1; }
+
+
+      - name: Place both libraries for the Java suites
+        id: java_9
+        if: ${{ !cancelled() && steps.core_ready.outcome == 'success' && (inputs.java && inputs.java_jni && inputs.mode != 'pr') && !contains(format('{0} {1} {2} {3} {4} {5}', steps.java_3.outcome, steps.java_4.outcome, steps.java_jdk_floor.outcome, steps.java_6.outcome, steps.java_companions.outcome, steps.java_8.outcome), 'failure') }}
+        env:
+          RESOURCES_DIR: ${{ inputs.java_resources_dir }}
+        run: |
+          set -euo pipefail
+          : "${RESOURCES_DIR:?java_jni on osx-x64 needs java_resources_dir}"
+          mkdir -p "$RESOURCES_DIR/osx-x64"
+          cp "out/lib${{ inputs.crate }}.dylib" "java/jni/target/x86_64-apple-darwin/release/lib${{ inputs.crate }}_jni.dylib" "$RESOURCES_DIR/osx-x64/"
+
+
+      # The pinned companion, in the suite's own Gradle build: every copy the suites load (each
+      # project's runtimeClasspath and testRuntimeClasspath, each Test and JavaExec task's
+      # classpath) is the job-local repository's jar, byte for byte (companionOrigin, which every
+      # Test and JavaExec task depends on as well).
+      - name: The suite takes the pinned companion
+        id: java_10
+        if: ${{ !cancelled() && steps.core_ready.outcome == 'success' && (inputs.java && inputs.java_jni && inputs.mode != 'pr') && !contains(format('{0} {1} {2} {3} {4} {5} {6}', steps.java_3.outcome, steps.java_4.outcome, steps.java_jdk_floor.outcome, steps.java_6.outcome, steps.java_companions.outcome, steps.java_8.outcome, steps.java_9.outcome), 'failure') && (steps.java_companions.outputs.active == 'true') }}
+        env:
+          FETCH_PYTHON: ${{ steps.java_companions.outputs.python }}
+        run: '"$FETCH_PYTHON" .hyperforge/.github/scripts/companion_origin.py java --root . --dir java --installed'
+
+
+      # Gradle picks the library directory from the JVM's own os.arch: an arm64 JVM here would
+      # look for osx-arm64 and the x86_64 libraries would never load.
+      - name: Test Java (JNI) on an x64 JDK, primary and floor
+        id: java_11
+        if: ${{ !cancelled() && steps.core_ready.outcome == 'success' && (inputs.java && inputs.java_jni && inputs.mode != 'pr') && !contains(format('{0} {1} {2} {3} {4} {5} {6} {7}', steps.java_3.outcome, steps.java_4.outcome, steps.java_jdk_floor.outcome, steps.java_6.outcome, steps.java_companions.outcome, steps.java_8.outcome, steps.java_9.outcome, steps.java_10.outcome), 'failure') }}
+        working-directory: java
+        env:
+          JDK_FLOOR_PATH: ${{ steps.java_jdk_floor.outputs.path }}
+        run: |
+          set -euo pipefail
+          java -XshowSettings:properties -version 2>&1 | grep 'os.arch = x86_64'
+          chmod +x gradlew
+          ./gradlew test testFloor checkSuiteParity javadoc --console=plain -Dorg.gradle.java.installations.paths="$JDK_FLOOR_PATH" -Dorg.gradle.java.installations.auto-detect=false
+
+
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        id: java_12
+        if: ${{ !cancelled() && steps.core_ready.outcome == 'success' && (inputs.java && inputs.java_jni && inputs.mode != 'pr') && !contains(format('{0} {1} {2} {3} {4} {5} {6} {7} {8}', steps.java_3.outcome, steps.java_4.outcome, steps.java_jdk_floor.outcome, steps.java_6.outcome, steps.java_companions.outcome, steps.java_8.outcome, steps.java_9.outcome, steps.java_10.outcome, steps.java_11.outcome), 'failure') }}
+        with:
+          name: jni-osx-x64
+          path: java/jni/target/x86_64-apple-darwin/release/lib${{ inputs.crate }}_jni.dylib
+          if-no-files-found: error
+
+
+      - name: Attest the JNI library's build provenance
+        id: java_13
+        if: ${{ !cancelled() && steps.core_ready.outcome == 'success' && (inputs.java && inputs.java_jni && inputs.mode != 'pr') && !contains(format('{0} {1} {2} {3} {4} {5} {6} {7} {8} {9}', steps.java_3.outcome, steps.java_4.outcome, steps.java_jdk_floor.outcome, steps.java_6.outcome, steps.java_companions.outcome, steps.java_8.outcome, steps.java_9.outcome, steps.java_10.outcome, steps.java_11.outcome, steps.java_12.outcome), 'failure') && (inputs.java_jni && inputs.attest_native && github.event.inputs.purpose == 'release') }}
+        uses: actions/attest-build-provenance@4d101475d8b20a2381f78447822ac1eab6504dd8 # v4.2.2
+        with:
+          subject-path: java/jni/target/x86_64-apple-darwin/release/lib${{ inputs.crate }}_jni.dylib
+
+      # ---- hyper-test-typescript.yml: test-osx-x64 ----
+      - uses: dtolnay/rust-toolchain@b725eda525362e7cf34af9a7243cac1e3f01a7ec # stable
+        id: typescript_3
+        if: ${{ !cancelled() && steps.core_ready.outcome == 'success' && (inputs.node && inputs.mode != 'pr') }}
+        with:
+          targets: x86_64-apple-darwin
+
+
+      # The addon, cross-built: the install and the napi CLI run on the arm64 Node, and --target
+      # names the x86_64 triple. Then an x64 Node, which runs under Rosetta, loads it and runs
+      # the suite: an x64 Node is a download away, where an x64 Ruby would be the leg.
+      - uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7.1.0
+        id: typescript_4
+        if: ${{ !cancelled() && steps.core_ready.outcome == 'success' && (inputs.node && inputs.mode != 'pr') && !contains(format('{0}', steps.typescript_3.outcome), 'failure') }}
+        with:
+          node-version: ${{ inputs.node_version }}
+
+      - uses: oven-sh/setup-bun@0c5077e51419868618aeaa5fe8019c62421857d6 # v2.2.0
+        id: typescript_5
+        if: ${{ !cancelled() && steps.core_ready.outcome == 'success' && (inputs.node && inputs.mode != 'pr') && !contains(format('{0} {1}', steps.typescript_3.outcome, steps.typescript_4.outcome), 'failure') }}
+        with:
+          bun-version: ${{ inputs.bun_version }}
+
+
+      # The pinned companion (companion-pins): nothing without a `companions` block in hyper.json,
+      # the release guard alone in a release dispatch, and otherwise the Cargo patch and the npm
+      # wiring (HyperCast packed with the osx-x64 addon), each proven, before the addon is
+      # cross-built and before the install.
+      - name: Fetch the companions
+        id: typescript_companions
+        if: ${{ !cancelled() && steps.core_ready.outcome == 'success' && (inputs.node && inputs.mode != 'pr') && !contains(format('{0} {1} {2}', steps.typescript_3.outcome, steps.typescript_4.outcome, steps.typescript_5.outcome), 'failure') }}
+        uses: ./.hyperforge/.github/actions/fetch-companions
+        with:
+          leg: hyper-test-typescript.yml:test-osx-x64:osx-x64
+
+
+      - name: Cross-build the TypeScript addon for x86_64
+        id: typescript_7
+        if: ${{ !cancelled() && steps.core_ready.outcome == 'success' && (inputs.node && inputs.mode != 'pr') && !contains(format('{0} {1} {2} {3}', steps.typescript_3.outcome, steps.typescript_4.outcome, steps.typescript_5.outcome, steps.typescript_companions.outcome), 'failure') }}
+        run: |
+          set -euo pipefail
+          (cd typescript && { if [ -f bun.lock ]; then bun install --frozen-lockfile; else npm ci; fi; } && bunx --bun napi build --release --platform --target x86_64-apple-darwin --js binding.js --dts binding.d.ts)
+          git diff --exit-code -- typescript/index.js typescript/index.d.ts typescript/binding.js typescript/binding.d.ts
+          archs="$(lipo -archs typescript/*.node)"
+          echo "architectures: $archs"
+          [ "$archs" = x86_64 ] || { echo "::error::expected an x86_64 addon, got: $archs"; exit 1; }
+
+
+      - uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7.1.0
+        id: typescript_8
+        if: ${{ !cancelled() && steps.core_ready.outcome == 'success' && (inputs.node && inputs.mode != 'pr') && !contains(format('{0} {1} {2} {3} {4}', steps.typescript_3.outcome, steps.typescript_4.outcome, steps.typescript_5.outcome, steps.typescript_companions.outcome, steps.typescript_7.outcome), 'failure') }}
+        with:
+          node-version: ${{ inputs.node_version }}
+          architecture: x64
+
+
+      # Under the x64 Node that runs the suite, after the last install.
+      - name: The suite takes the pinned companion
+        id: typescript_9
+        if: ${{ !cancelled() && steps.core_ready.outcome == 'success' && (inputs.node && inputs.mode != 'pr') && !contains(format('{0} {1} {2} {3} {4} {5}', steps.typescript_3.outcome, steps.typescript_4.outcome, steps.typescript_5.outcome, steps.typescript_companions.outcome, steps.typescript_7.outcome, steps.typescript_8.outcome), 'failure') && (steps.typescript_companions.outputs.active == 'true') }}
+        env:
+          FETCH_PYTHON: ${{ steps.typescript_companions.outputs.python }}
+        run: '"$FETCH_PYTHON" .hyperforge/.github/scripts/companion_origin.py npm --root . --dir typescript --installed'
+
+
+      - name: Test TypeScript bindings on x64 Node, under Rosetta
+        id: typescript_10
+        if: ${{ !cancelled() && steps.core_ready.outcome == 'success' && (inputs.node && inputs.mode != 'pr') && !contains(format('{0} {1} {2} {3} {4} {5} {6}', steps.typescript_3.outcome, steps.typescript_4.outcome, steps.typescript_5.outcome, steps.typescript_companions.outcome, steps.typescript_7.outcome, steps.typescript_8.outcome, steps.typescript_9.outcome), 'failure') }}
+        working-directory: typescript
+        run: |
+          set -euo pipefail
+          node -p '`node ${process.version} on ${process.arch}`'
+          [ "$(node -p process.arch)" = x64 ] || { echo "::error::the Node on PATH is not x64"; exit 1; }
+          bun run test
+
+
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        id: typescript_11
+        if: ${{ !cancelled() && steps.core_ready.outcome == 'success' && (inputs.node && inputs.mode != 'pr') && !contains(format('{0} {1} {2} {3} {4} {5} {6} {7}', steps.typescript_3.outcome, steps.typescript_4.outcome, steps.typescript_5.outcome, steps.typescript_companions.outcome, steps.typescript_7.outcome, steps.typescript_8.outcome, steps.typescript_9.outcome, steps.typescript_10.outcome), 'failure') }}
+        with:
+          name: node-osx-x64
+          path: typescript/*.node
+          if-no-files-found: error
+
+
+      - name: Attest the TypeScript addon's build provenance
+        id: typescript_12
+        if: ${{ !cancelled() && steps.core_ready.outcome == 'success' && (inputs.node && inputs.mode != 'pr') && !contains(format('{0} {1} {2} {3} {4} {5} {6} {7} {8}', steps.typescript_3.outcome, steps.typescript_4.outcome, steps.typescript_5.outcome, steps.typescript_companions.outcome, steps.typescript_7.outcome, steps.typescript_8.outcome, steps.typescript_9.outcome, steps.typescript_10.outcome, steps.typescript_11.outcome), 'failure') && (inputs.node && inputs.attest_native && github.event.inputs.purpose == 'release') }}
+        uses: actions/attest-build-provenance@4d101475d8b20a2381f78447822ac1eab6504dd8 # v4.2.2
+        with:
+          subject-path: typescript/*.node
+
+      # ---- hyper-build-wheels.yml: build-wheels ----
+
+      - uses: dtolnay/rust-toolchain@b725eda525362e7cf34af9a7243cac1e3f01a7ec # stable
+        id: wheels_3
+        env:
+          CRATE: ${{ inputs.crate }}
+          RID: ${{ matrix.rid }}
+          GIL_PYTHON: ${{ inputs.python_version }}
+          FT_PYTHON: ${{ inputs.wheels_python_freethreaded_version }}
+          ABI3T_PYTHON: ${{ inputs.python_abi3t_version }}
+        if: ${{ !cancelled() && steps.core_ready.outcome == 'success' && (inputs.mode != 'pr' && inputs.native_wheels) }}
+        with:
+          targets: ${{ matrix.rid == 'osx-x64' && 'x86_64-apple-darwin' || '' }}
+
+
+      # The hosted arm64 images ship with Rosetta 2; this is for the day one does not.
+      - name: Make sure Rosetta 2 is there for the x64 Python
+        id: wheels_4
+        env:
+          CRATE: ${{ inputs.crate }}
+          RID: ${{ matrix.rid }}
+          GIL_PYTHON: ${{ inputs.python_version }}
+          FT_PYTHON: ${{ inputs.wheels_python_freethreaded_version }}
+          ABI3T_PYTHON: ${{ inputs.python_abi3t_version }}
+        if: ${{ !cancelled() && steps.core_ready.outcome == 'success' && (inputs.mode != 'pr' && inputs.native_wheels) && !contains(format('{0}', steps.wheels_3.outcome), 'failure') && (matrix.rid == 'osx-x64') }}
+        shell: bash -e {0}
+        run: |
+          set -euo pipefail
+          if ! arch -x86_64 /usr/bin/true 2>/dev/null; then
+            softwareupdate --install-rosetta --agree-to-license
+          fi
+          arch -x86_64 /usr/bin/true
+
+
+      # Every interpreter a wheel is built with or installed on. The musl legs need none of
+      # them: maturin builds those in its own image, and the wheels are installed in
+      # containers. `architecture` is empty on every row but osx-x64, which setup-python
+      # reads as the runner's own. Only the last one, the GIL CPython, goes on PATH; the
+      # others are reached by the paths they report.
+      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
+        id: wheels_ft-python
+        env:
+          CRATE: ${{ inputs.crate }}
+          RID: ${{ matrix.rid }}
+          GIL_PYTHON: ${{ inputs.python_version }}
+          FT_PYTHON: ${{ inputs.wheels_python_freethreaded_version }}
+          ABI3T_PYTHON: ${{ inputs.python_abi3t_version }}
+        if: ${{ !cancelled() && steps.core_ready.outcome == 'success' && (inputs.mode != 'pr' && inputs.native_wheels) && !contains(format('{0} {1}', steps.wheels_3.outcome, steps.wheels_4.outcome), 'failure') && (inputs.wheels_python_freethreaded_version != '' && !startsWith(matrix.rid, 'linux-musl-')) }}
+        with:
+          python-version: ${{ inputs.wheels_python_freethreaded_version }}
+          architecture: ${{ matrix.python_arch }}
+          update-environment: false
+
+
+      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
+        id: wheels_abi3t-python
+        env:
+          CRATE: ${{ inputs.crate }}
+          RID: ${{ matrix.rid }}
+          GIL_PYTHON: ${{ inputs.python_version }}
+          FT_PYTHON: ${{ inputs.wheels_python_freethreaded_version }}
+          ABI3T_PYTHON: ${{ inputs.python_abi3t_version }}
+        if: ${{ !cancelled() && steps.core_ready.outcome == 'success' && (inputs.mode != 'pr' && inputs.native_wheels) && !contains(format('{0} {1} {2}', steps.wheels_3.outcome, steps.wheels_4.outcome, steps.wheels_ft-python.outcome), 'failure') && (!startsWith(matrix.rid, 'linux-musl-')) }}
+        with:
+          python-version: ${{ inputs.python_abi3t_version }}
+          architecture: ${{ matrix.python_arch }}
+          update-environment: false
+
+
+      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
+        id: wheels_abi3t-ft-python
+        env:
+          CRATE: ${{ inputs.crate }}
+          RID: ${{ matrix.rid }}
+          GIL_PYTHON: ${{ inputs.python_version }}
+          FT_PYTHON: ${{ inputs.wheels_python_freethreaded_version }}
+          ABI3T_PYTHON: ${{ inputs.python_abi3t_version }}
+        if: ${{ !cancelled() && steps.core_ready.outcome == 'success' && (inputs.mode != 'pr' && inputs.native_wheels) && !contains(format('{0} {1} {2} {3}', steps.wheels_3.outcome, steps.wheels_4.outcome, steps.wheels_ft-python.outcome, steps.wheels_abi3t-python.outcome), 'failure') && (!startsWith(matrix.rid, 'linux-musl-')) }}
+        with:
+          python-version: ${{ inputs.python_abi3t_version }}t
+          architecture: ${{ matrix.python_arch }}
+          update-environment: false
+
+
+      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
+        id: wheels_gil-python
+        env:
+          CRATE: ${{ inputs.crate }}
+          RID: ${{ matrix.rid }}
+          GIL_PYTHON: ${{ inputs.python_version }}
+          FT_PYTHON: ${{ inputs.wheels_python_freethreaded_version }}
+          ABI3T_PYTHON: ${{ inputs.python_abi3t_version }}
+        if: ${{ !cancelled() && steps.core_ready.outcome == 'success' && (inputs.mode != 'pr' && inputs.native_wheels) && !contains(format('{0} {1} {2} {3} {4}', steps.wheels_3.outcome, steps.wheels_4.outcome, steps.wheels_ft-python.outcome, steps.wheels_abi3t-python.outcome, steps.wheels_abi3t-ft-python.outcome), 'failure') }}
+        with:
+          python-version: ${{ inputs.python_version }}
+          architecture: ${{ matrix.python_arch }}
+
+
+      # The pinned companion (companion-pins): nothing without a `companions` block in
+      # hyper.json, the release guard alone in a release dispatch, and otherwise the Cargo
+      # patch, proven (on Linux maturin builds in its own image, where before-script-linux
+      # below writes and proves it again), and the requirement rewritten to the pin's version,
+      # which each wheel built below then carries. Every interpreter a wheel is installed on
+      # takes the pinned wheel pip chooses for it, and proves it, in the install step: none
+      # here, since osx-x64's runs under Rosetta and the musl ones in containers.
+      - name: Fetch the companions
+        id: wheels_companions
+        if: ${{ !cancelled() && steps.core_ready.outcome == 'success' && (inputs.mode != 'pr' && inputs.native_wheels) && !contains(format('{0} {1} {2} {3} {4} {5}', steps.wheels_3.outcome, steps.wheels_4.outcome, steps.wheels_ft-python.outcome, steps.wheels_abi3t-python.outcome, steps.wheels_abi3t-ft-python.outcome, steps.wheels_gil-python.outcome), 'failure') }}
+        uses: ./.hyperforge/.github/actions/fetch-companions
+        env:
+          CRATE: ${{ inputs.crate }}
+          RID: ${{ matrix.rid }}
+          GIL_PYTHON: ${{ inputs.python_version }}
+          FT_PYTHON: ${{ inputs.wheels_python_freethreaded_version }}
+          ABI3T_PYTHON: ${{ inputs.python_abi3t_version }}
+          HYPER_COMPANION_PYTHON: none
+        with:
+          leg: hyper-build-wheels.yml:build-wheels:${{ matrix.rid }}
+
+
+      # Two maturin runs, not one with every interpreter: given an abi3t-capable one beside
+      # the GIL CPython, maturin builds abi3t once and makes the GIL wheel version-specific
+      # (cp314-cp314), which loses the abi3 wheel 3.11-3.13 install. On Linux maturin runs in
+      # its own image, where the runner's interpreters don't exist, so they go by name: the
+      # manylinux image has them all under /opt/python, and in the musl cross image, which
+      # has none, maturin uses its own sysconfig for each.
+      - name: Choose the interpreters maturin builds with
+        id: wheels_interpreters
+        if: ${{ !cancelled() && steps.core_ready.outcome == 'success' && (inputs.mode != 'pr' && inputs.native_wheels) && !contains(format('{0} {1} {2} {3} {4} {5} {6}', steps.wheels_3.outcome, steps.wheels_4.outcome, steps.wheels_ft-python.outcome, steps.wheels_abi3t-python.outcome, steps.wheels_abi3t-ft-python.outcome, steps.wheels_gil-python.outcome, steps.wheels_companions.outcome), 'failure') }}
+        shell: bash
+        env:
+          CRATE: ${{ inputs.crate }}
+          RID: ${{ matrix.rid }}
+          GIL_PYTHON: ${{ inputs.python_version }}
+          FT_PYTHON: ${{ inputs.wheels_python_freethreaded_version }}
+          ABI3T_PYTHON: ${{ inputs.python_abi3t_version }}
+          GIL_PATH: ${{ steps.wheels_gil-python.outputs.python-path }}
+          FT_PATH: ${{ steps.wheels_ft-python.outputs.python-path }}
+          ABI3T_PATH: ${{ steps.wheels_abi3t-python.outputs.python-path }}
+        run: |
+          set -euo pipefail
+          if [[ "$RID" == linux-* ]]; then
+            abi3="python$GIL_PYTHON"
+            rest="${FT_PYTHON:+python$FT_PYTHON }python$ABI3T_PYTHON"
+          else
+            abi3="$GIL_PATH"
+            rest="${FT_PYTHON:+$FT_PATH }$ABI3T_PATH"
+          fi
+          echo "abi3=$abi3" >> "$GITHUB_OUTPUT"
+          echo "rest=$rest" >> "$GITHUB_OUTPUT"
+
+
+      - name: Build the abi3 wheel
+        id: wheels_11
+        env:
+          CRATE: ${{ inputs.crate }}
+          RID: ${{ matrix.rid }}
+          GIL_PYTHON: ${{ inputs.python_version }}
+          FT_PYTHON: ${{ inputs.wheels_python_freethreaded_version }}
+          ABI3T_PYTHON: ${{ inputs.python_abi3t_version }}
+        if: ${{ !cancelled() && steps.core_ready.outcome == 'success' && (inputs.mode != 'pr' && inputs.native_wheels) && !contains(format('{0} {1} {2} {3} {4} {5} {6} {7}', steps.wheels_3.outcome, steps.wheels_4.outcome, steps.wheels_ft-python.outcome, steps.wheels_abi3t-python.outcome, steps.wheels_abi3t-ft-python.outcome, steps.wheels_gil-python.outcome, steps.wheels_companions.outcome, steps.wheels_interpreters.outcome), 'failure') }}
+        uses: PyO3/maturin-action@e83996d129638aa358a18fbd1dfb82f0b0fb5d3b # v1.51.0
+        with:
+          working-directory: python
+          target: ${{ matrix.target }}
+          manylinux: ${{ matrix.manylinux != '' && matrix.manylinux || 'off' }}
+          args: --release --out dist -i ${{ steps.wheels_interpreters.outputs.abi3 }}
+          # The pinned companion inside maturin's image, which has a $CARGO_HOME of its own and
+          # mounts the checkout at its own path: the patch, and its proof before maturin builds
+          # (companion_container.sh). Nothing without .companions/env.
+          before-script-linux: |
+            . "$GITHUB_WORKSPACE/.hyperforge/.github/scripts/companion_container.sh"
+            companion_cargo "$GITHUB_WORKSPACE" "$GITHUB_WORKSPACE" "$GITHUB_WORKSPACE/rust"
+
+
+      - name: Build the free-threaded and abi3t wheels
+        id: wheels_12
+        env:
+          CRATE: ${{ inputs.crate }}
+          RID: ${{ matrix.rid }}
+          GIL_PYTHON: ${{ inputs.python_version }}
+          FT_PYTHON: ${{ inputs.wheels_python_freethreaded_version }}
+          ABI3T_PYTHON: ${{ inputs.python_abi3t_version }}
+        if: ${{ !cancelled() && steps.core_ready.outcome == 'success' && (inputs.mode != 'pr' && inputs.native_wheels) && !contains(format('{0} {1} {2} {3} {4} {5} {6} {7} {8}', steps.wheels_3.outcome, steps.wheels_4.outcome, steps.wheels_ft-python.outcome, steps.wheels_abi3t-python.outcome, steps.wheels_abi3t-ft-python.outcome, steps.wheels_gil-python.outcome, steps.wheels_companions.outcome, steps.wheels_interpreters.outcome, steps.wheels_11.outcome), 'failure') }}
+        uses: PyO3/maturin-action@e83996d129638aa358a18fbd1dfb82f0b0fb5d3b # v1.51.0
+        with:
+          working-directory: python
+          target: ${{ matrix.target }}
+          manylinux: ${{ matrix.manylinux != '' && matrix.manylinux || 'off' }}
+          args: --release --out dist -i ${{ steps.wheels_interpreters.outputs.rest }}
+          # The pinned companion inside maturin's image, which has a $CARGO_HOME of its own and
+          # mounts the checkout at its own path: the patch, and its proof before maturin builds
+          # (companion_container.sh). Nothing without .companions/env.
+          before-script-linux: |
+            . "$GITHUB_WORKSPACE/.hyperforge/.github/scripts/companion_container.sh"
+            companion_cargo "$GITHUB_WORKSPACE" "$GITHUB_WORKSPACE" "$GITHUB_WORKSPACE/rust"
+
+
+      # Each wheel itself — maturin's packaging, the bundled libraries, the tag pip selects
+      # it by — installed and imported on every interpreter it is for, before anything is
+      # attested or uploaded. hyper-test-python.yml tests the extension as a staged
+      # library; through 0.3.0 the wheels went to PyPI without being installed once. The
+      # check is small on purpose: the right backend loaded, the core inside reports the
+      # version in rust/Cargo.toml (also the version in the wheel's file name), and the GIL
+      # is off on a free-threaded interpreter after the import, which is the extension
+      # declaring it needs none (an extension that doesn't gets the GIL switched back on,
+      # with a RuntimeWarning, here an error). Each interpreter installs the wheel by its own
+      # path, so pip refuses it outright if its tags don't fit, and its dependencies come
+      # from PyPI: a package depending on another Hyper* one needs that one's free-threaded
+      # wheels published first. Each musl wheel must carry its own libgcc_s, and the abi3 one
+      # is installed on a bare Alpine image, where a wheel without it cannot import. The
+      # abi3t one goes on Alpine's 3.15 image, and the free-threaded installs run on the pypa
+      # musllinux image, since Alpine's python images have no free-threaded build.
+      - name: Install each wheel and call into it
+        id: wheels_13
+        if: ${{ !cancelled() && steps.core_ready.outcome == 'success' && (inputs.mode != 'pr' && inputs.native_wheels) && !contains(format('{0} {1} {2} {3} {4} {5} {6} {7} {8} {9}', steps.wheels_3.outcome, steps.wheels_4.outcome, steps.wheels_ft-python.outcome, steps.wheels_abi3t-python.outcome, steps.wheels_abi3t-ft-python.outcome, steps.wheels_gil-python.outcome, steps.wheels_companions.outcome, steps.wheels_interpreters.outcome, steps.wheels_11.outcome, steps.wheels_12.outcome), 'failure') }}
+        shell: bash
+        env:
+          CRATE: ${{ inputs.crate }}
+          RID: ${{ matrix.rid }}
+          GIL_PYTHON: ${{ inputs.python_version }}
+          FT_PYTHON: ${{ inputs.wheels_python_freethreaded_version }}
+          ABI3T_PYTHON: ${{ inputs.python_abi3t_version }}
+          COMPANIONS: ${{ steps.wheels_companions.outputs.active }}
+          FETCH_PYTHON: ${{ steps.wheels_companions.outputs.python }}
+        run: |
+          set -euo pipefail
+          want=$(sed -n 's/^version = "\(.*\)"/\1/p' rust/Cargo.toml | head -1)
+          abi3=$(ls python/dist/"$CRATE-$want"-cp311-abi3-*.whl)
+          abi3t=$(ls python/dist/"$CRATE-$want"-cp3*-abi3.abi3t-*.whl)
+          wheels=(python/dist/*.whl)
+          expected=2
+          if [[ -n "$FT_PYTHON" ]]; then
+            ft_tag="cp${FT_PYTHON%t}"; ft_tag="${ft_tag/./}"
+            ft=$(ls python/dist/"$CRATE-$want-$ft_tag-${ft_tag}t"-*.whl)
+            expected=3
+          fi
+          if [[ "${#wheels[@]}" -ne "$expected" ]]; then
+            echo "::error::Expected $expected wheels, found ${#wheels[@]}: ${wheels[*]}"
+            exit 1
+          fi
+          check() {
+            echo "import sys, $CRATE; assert $CRATE.native_version() == '$want', $CRATE.native_version(); assert getattr(sys, '_is_gil_enabled', lambda: True)() == $1, 'GIL enabled: ' + str(sys._is_gil_enabled()); print('$CRATE', $CRATE.native_version(), 'on', sys.version.split()[0], 'GIL', sys._is_gil_enabled())"
+          }
+          # A pinned companion: each interpreter takes the pinned wheel pip chooses for it from
+          # the staged ones, installed and proven before the consumer's (whose requirement is
+          # the pin's version, which that copy meets), and proven again after it. In a
+          # container, the Forge's own scripts run from the mounted checkout (companion_python).
+          forge=.hyperforge/.github/scripts
+          companion=""
+          if [[ "$COMPANIONS" == true ]]; then
+            companion='. /src/'"$forge"'/companion_container.sh && companion_python /src /src/'"$forge"' '
+          fi
+          if [[ "$RID" == linux-musl-* ]]; then
+            # $1 image, $2 a setup command or "", $3 the interpreter, $4 the install and check.
+            # Without a pin, the image runs "$2 && $4" alone; with one, $4 runs between the
+            # companion's install and its second proof, the checkout mounted for the Forge's
+            # scripts and the pinned files.
+            in_docker() {
+              if [[ -z "$companion" ]]; then
+                docker run --rm -v "$PWD/python/dist:/dist:ro" "$1" sh -euc "${2:+$2 && }$4"
+                return
+              fi
+              local script="${companion}$3 wire; { $4; }; ${companion}$3 origin"
+              [[ -n "$2" ]] && script="$2 && $script"
+              docker run --rm -e PIP_ROOT_USER_ACTION=ignore -v "$PWD:/src:ro" -v "$PWD/python/dist:/dist:ro" "$1" sh -euc "$script"
+            }
+            for wheel in "${wheels[@]}"; do
+              if ! python -m zipfile -l "$wheel" | grep "$CRATE.libs/libgcc_s-" >/dev/null; then
+                echo "::error::$wheel does not bundle libgcc_s"
+                exit 1
+              fi
+            done
+            # Only the GIL image is bare: from 3.15, Alpine's python image links the system
+            # mpdecimal, which brings libstdc++ and libgcc with it.
+            in_docker "python:$GIL_PYTHON-alpine" "" python3 "if ls /usr/lib/libgcc_s* >/dev/null 2>&1; then echo libgcc is installed, so this run proves nothing; exit 1; fi; pip install -q --root-user-action=ignore /dist/$(basename "$abi3") && python -W error::RuntimeWarning -c \"$(check True)\""
+            in_docker "python:$ABI3T_PYTHON-alpine" "" python3 "pip install -q --root-user-action=ignore /dist/$(basename "$abi3t") && python -W error::RuntimeWarning -c \"$(check True)\""
+            arch=x86_64; [[ "$RID" == *-arm64 ]] && arch=aarch64
+            pypa=quay.io/pypa/musllinux_1_2_$arch
+            pairs="${ABI3T_PYTHON}t:$(basename "$abi3t")"
+            [[ -n "$FT_PYTHON" ]] && pairs="$FT_PYTHON:$(basename "$ft") $pairs"
+            for pair in $pairs; do
+              v="${pair%%:*}"; v="${v%t}"; tag="cp${v/./}"
+              in_docker "$pypa" "/opt/python/$tag-${tag}t/bin/python -m venv /v" /v/bin/python "/v/bin/pip install -q /dist/${pair#*:} && /v/bin/python -W error::RuntimeWarning -c \"$(check False)\""
+            done
+          else
+            # The osx-x64 leg runs on an arm64 runner. setup-python's "x64" macOS build is
+            # the python.org installer, which is a universal binary, and a universal binary
+            # runs its arm64 slice there — where pip rightly refuses an x86_64 wheel ("not a
+            # supported wheel on this platform", the 0.4.0 releases' first run). `arch
+            # -x86_64` runs the Intel slice under Rosetta, which is the interpreter this
+            # wheel is for. A function, not an empty array: macOS ships bash 3.2, where
+            # expanding an empty array under `set -u` is an "unbound variable" error.
+            run() { "$@"; }
+            if [[ "$RID" == osx-x64 ]]; then run() { arch -x86_64 "$@"; }; fi
+            # With a pin: --force-reinstall reinstalls the wheel's dependencies too, from the
+            # index, which would replace the pinned companion; with --no-deps it reinstalls the
+            # wheel alone, and the plain install then finds the pin meeting its requirement.
+            under=""
+            if [[ "$RID" == osx-x64 ]]; then under="arch -x86_64 "; fi
+            on() {
+              local name=$1 py=$2 wheel=$3 gil=$4
+              run "$py" -c 'import platform, sys; print("'"$name"' interpreter:", platform.machine(), sys.version.split()[0])'
+              if [[ -n "$companion" ]]; then
+                "$FETCH_PYTHON" "$forge/companion_wire.py" python --root . --python "$under$py"
+                run "$py" -m pip install --quiet --force-reinstall --no-deps "$wheel"
+                run "$py" -m pip install --quiet "$wheel"
+                "$FETCH_PYTHON" "$forge/companion_origin.py" python --root . --python "$under$py"
+              else
+                run "$py" -m pip install --quiet --force-reinstall "$wheel"
+              fi
+              (cd "$RUNNER_TEMP" && run "$py" -W error::RuntimeWarning -c "$(check "$gil")")
+            }
+            on gil "${{ steps.wheels_gil-python.outputs.python-path }}" "$abi3" True
+            if [[ -n "$FT_PYTHON" ]]; then
+              on ft "${{ steps.wheels_ft-python.outputs.python-path }}" "$ft" False
+            fi
+            on abi3t "${{ steps.wheels_abi3t-python.outputs.python-path }}" "$abi3t" True
+            on abi3t-ft "${{ steps.wheels_abi3t-ft-python.outputs.python-path }}" "$abi3t" False
+          fi
+
+
+      # `pip download` hands a consumer a compiled extension module sealed inside the
+      # package rather than as a file of its own, so the wheel is what gets attested. A
+      # caller's release verifies this before it publishes, and a consumer can afterwards:
+      #
+      #     gh attestation verify <wheel> --repo <owner>/<repo> --signer-repo SkunkWerkx/.github
+      #
+      # --signer-repo because this step lives in the forge: Fulcio records the forge as the
+      # build signer and the calling repository as the source, and `--repo` alone asserts
+      # both are the caller. gh-action-pypi-publish's PEP 740 attestations are separate:
+      # they live on PyPI and are made at publish time, from the caller's own workflow.
+      - name: Attest wheel build provenance
+        id: wheels_14
+        env:
+          CRATE: ${{ inputs.crate }}
+          RID: ${{ matrix.rid }}
+          GIL_PYTHON: ${{ inputs.python_version }}
+          FT_PYTHON: ${{ inputs.wheels_python_freethreaded_version }}
+          ABI3T_PYTHON: ${{ inputs.python_abi3t_version }}
+        if: ${{ !cancelled() && steps.core_ready.outcome == 'success' && (inputs.mode != 'pr' && inputs.native_wheels) && !contains(format('{0} {1} {2} {3} {4} {5} {6} {7} {8} {9} {10}', steps.wheels_3.outcome, steps.wheels_4.outcome, steps.wheels_ft-python.outcome, steps.wheels_abi3t-python.outcome, steps.wheels_abi3t-ft-python.outcome, steps.wheels_gil-python.outcome, steps.wheels_companions.outcome, steps.wheels_interpreters.outcome, steps.wheels_11.outcome, steps.wheels_12.outcome, steps.wheels_13.outcome), 'failure') && (inputs.attest && github.event.inputs.purpose == 'release') }}
+        uses: actions/attest-build-provenance@4d101475d8b20a2381f78447822ac1eab6504dd8 # v4.2.2
+        with:
+          subject-path: python/dist/*.whl
+
+
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        id: wheels_15
+        env:
+          CRATE: ${{ inputs.crate }}
+          RID: ${{ matrix.rid }}
+          GIL_PYTHON: ${{ inputs.python_version }}
+          FT_PYTHON: ${{ inputs.wheels_python_freethreaded_version }}
+          ABI3T_PYTHON: ${{ inputs.python_abi3t_version }}
+        if: ${{ !cancelled() && steps.core_ready.outcome == 'success' && (inputs.mode != 'pr' && inputs.native_wheels) && !contains(format('{0} {1} {2} {3} {4} {5} {6} {7} {8} {9} {10} {11}', steps.wheels_3.outcome, steps.wheels_4.outcome, steps.wheels_ft-python.outcome, steps.wheels_abi3t-python.outcome, steps.wheels_abi3t-ft-python.outcome, steps.wheels_gil-python.outcome, steps.wheels_companions.outcome, steps.wheels_interpreters.outcome, steps.wheels_11.outcome, steps.wheels_12.outcome, steps.wheels_13.outcome, steps.wheels_14.outcome), 'failure') }}
+        with:
+          name: pypi-wheels-${{ matrix.rid }}
+          path: python/dist/*.whl
+          if-no-files-found: error
+
+      - name: Disk left
+        if: always()
+        run: df -h . || true
+
+  go-big-endian:
+    if: inputs.mode != 'pr'
+    runs-on: ubuntu-26.04
+    defaults:
+      run:
+        shell: bash
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - name: Validate Forge workflow revision
+        env:
+          FORGE_WORKFLOW_SHA: ${{ job.workflow_sha }}
+        run: |
+          [[ "$FORGE_WORKFLOW_SHA" =~ ^[0-9a-f]{40}$ ]] || { echo "::error::Forge workflow revision must be a full immutable commit SHA"; exit 1; }
+      - name: Check out the executing Forge revision
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          repository: ${{ job.workflow_repository }}
+          ref: ${{ job.workflow_sha }}
+          path: .hyperforge
+          persist-credentials: false
+
+      # The runner's go builds the test binaries; the image only hosts them.
+      - uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7.1.0
+        with:
+          go-version-file: ${{ inputs.go_version_file }}
+          cache: false
+
+      # The pinned companion (companion-pins): nothing without a `companions` block in
+      # hyper.json, the release guard alone in a release dispatch, and otherwise the Go
+      # replace, proven, before the cross-build resolves the companion.
+      - name: Fetch the companions
+        uses: ./.hyperforge/.github/actions/fetch-companions
+        with:
+          leg: hyper-test-go.yml:test-big-endian:linux-x64
+
+      - uses: docker/setup-qemu-action@99012661954931238ded8c8b007157a8430204e1 # v4.4.0
+        with:
+          platforms: s390x
+
+      - name: Go on s390x, under QEMU
+        run: .hyperforge/.github/scripts/go_big_endian.sh go

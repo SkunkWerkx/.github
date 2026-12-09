@@ -39,7 +39,10 @@ deflate bytes never meet the attested ones.)
   asset   --rid RID --minor X.Y --version TAG --extension EXT [--ts nts|zts]
           prints the name of the zip one release leg ships, from the platform table
   matrix  --mode pr|release --versions "8.3 8.4 8.5" --floor 8.3
-          prints hyper-build-php-extension.yml's build matrix as JSON
+          prints every build (platform, minor, thread safety) as JSON, one entry each
+  jobs    --mode pr|release --versions "8.3 8.4 8.5" --floor 8.3
+          prints hyper-build-php-extension.yml's build matrix as JSON: one job per platform,
+          its builds in `slots`
   pie-pin prints PIE_VERSION and PIE_SHA256, for the workflow that fetches the phar
 
 A failure is one line on stderr, `php_ext_package: <reason>`, and exit status 1.
@@ -74,7 +77,8 @@ FACTS = '''echo json_encode([
 
 
 # The platforms a zip is built for, each on its own runner: (rid, runner label, how the leg gets
-# its PHP). Windows ARM64 has no native PHP build (PHP runs there as an x64 process), so win-x64
+# its PHP). The labels are the board's explicit ones, never `-latest`: every "job was not
+# acquired by Runner of type hosted" a board met was on macos-latest. Windows ARM64 has no native PHP build (PHP runs there as an x64 process), so win-x64
 # serves it. There is no osx-x64 zip: Homebrew bottles nothing for Intel macOS any more, and the
 # leg that compiled an x86_64 PHP from php.net's source under Rosetta on every uncached run
 # stalled 15 minutes at link before the run was cancelled (HyperUuid run 41188206120,
@@ -85,8 +89,8 @@ PLATFORMS = (
     ('linux-arm64', 'ubuntu-26.04-arm', 'glibc'),
     ('linux-musl-x64', 'ubuntu-26.04', 'musl'),
     ('linux-musl-arm64', 'ubuntu-26.04-arm', 'musl'),
-    ('osx-arm64', 'macos-latest', 'macos'),
-    ('win-x64', 'windows-latest', 'windows'),
+    ('osx-arm64', 'xcode-27', 'macos'),
+    ('win-x64', 'windows-2025-vs2026', 'windows'),
 )
 MINOR = re.compile(r'^\d+\.\d+$')
 # The minors a release ships: hyper-build-php-extension.yml's php_versions default and
@@ -111,6 +115,11 @@ LIBCS = {'glibc': 'glibc', 'musl': 'musl', 'macos': 'bsdlibc'}
 # threaded hosts (FrankenPHP, Apache's worker and event MPMs, Windows' thread-safe builds). PHP
 # refuses a module whose build ID names the other mode, so each is built against its own PHP.
 THREAD_SAFETY = ('nts', 'zts')
+# A job builds its platform's zips one after another, each in a slot: a step of
+# hyper-build-php-extension.yml's build job that calls php-ext-leg. The workflow has this many
+# such steps (test_php_ext_package holds the two equal), so four minors fit and a fifth is refused
+# here, before a job could drop it without a word.
+SLOTS = 8
 
 
 def minor_key(minor):
@@ -142,6 +151,29 @@ def matrix(mode, versions, floor):
         raise ValueError(f'mode is pr or release, not {mode!r}')
     return {'include': [leg(rid, runner, kind, minor, ts, mode == 'release' and rid == 'linux-x64' and minor == newest and ts == 'nts')
                         for (rid, runner, kind), minor, ts in triples]}
+
+
+# What a slot carries of its build: the rest (rid, os, kind) is the job's.
+SLOT_KEYS = ('minor', 'ts', 'stubs', 'artifact', 'msvc_toolset', 'msvc_component')
+
+
+def jobs(mode, versions, floor):
+    """matrix()'s builds as hyper-build-php-extension.yml runs them: one job per platform, its
+    builds in `slots`, oldest minor first and NTS before ZTS. A board asked for 36 runners this
+    way and now asks for six; the runners, not the minutes, were what it could not get
+    (README's ledger). `stubs` on the job says one of its slots is the stub build, so the job
+    takes clippy once."""
+    out = {}
+    for entry in matrix(mode, versions, floor)['include']:
+        job = out.setdefault(entry['rid'], {'rid': entry['rid'], 'os': entry['os'], 'kind': entry['kind'],
+                                            'stubs': False, 'slots': []})
+        job['stubs'] = job['stubs'] or entry['stubs']
+        job['slots'].append({key: entry[key] for key in SLOT_KEYS if key in entry})
+    for job in out.values():
+        if len(job['slots']) > SLOTS:
+            raise ValueError(f'{job["rid"]} would build {len(job["slots"])} zips in one job; the workflow has '
+                             f'{SLOTS} slots (php_ext_package.SLOTS and the build job\'s steps move together)')
+    return {'include': list(out.values())}
 
 
 def leg(rid, runner, kind, minor, ts, stubs):
@@ -334,10 +366,12 @@ def main():
     leg.add_argument('--version', required=True, help='the release tag, vX.Y.Z')
     leg.add_argument('--extension', required=True, help="the extension's name (the crate's)")
     leg.add_argument('--ts', default='nts', help='the thread safety, nts (the default) or zts')
-    legs = sub.add_parser('matrix', help="print the build workflow's matrix as JSON")
-    legs.add_argument('--mode', dest='leg_mode', required=True, help='pr or release')
-    legs.add_argument('--versions', required=True, help='the PHP minors, space-separated')
-    legs.add_argument('--floor', default='', help='the floor minor (release mode builds it; pr mode only validates it)')
+    for command, text in (('matrix', 'print every build as JSON'),
+                          ('jobs', "print the build workflow's matrix as JSON, one job per platform")):
+        legs = sub.add_parser(command, help=text)
+        legs.add_argument('--mode', dest='leg_mode', required=True, help='pr or release')
+        legs.add_argument('--versions', required=True, help='the PHP minors, space-separated')
+        legs.add_argument('--floor', default='', help='the floor minor (release mode builds it; pr mode only validates it)')
     sub.add_parser('pie-pin', help='print PIE_VERSION and PIE_SHA256')
     args = parser.parse_args()
     try:
@@ -351,6 +385,8 @@ def main():
 def run(args):
     if args.mode == 'matrix':
         print(json.dumps(matrix(args.leg_mode, args.versions, args.floor)))
+    elif args.mode == 'jobs':
+        print(json.dumps(jobs(args.leg_mode, args.versions, args.floor)))
     elif args.mode == 'pie-pin':
         print(PIE_VERSION, PIE_SHA256)
     elif args.mode == 'asset':
