@@ -25,5 +25,5 @@ fetch "https://github.com/php/pie/releases/download/$T/pie.phar" /tmp/pie.phar
 sudo install -m 0755 /tmp/pie.phar /usr/local/bin/pie
 rm /tmp/pie.phar
 # CARGO_PHP_VERSION in php/tools/generate-stubs.php. Must run with php already on PATH.
-cargo install cargo-php --version 0.2.2 --locked
+cargo install cargo-php --version 0.2.5 --locked
 rm -rf "$CARGO_HOME/registry" "$CARGO_HOME/git"

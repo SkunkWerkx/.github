@@ -54,8 +54,8 @@ import re
 import subprocess
 import zipfile
 
-PIE_VERSION = '1.5.5'
-PIE_SHA256 = '2ca0dff6868f1b53c095625674deef38ac698588e0a25e4321cd834a5b7553bc'
+PIE_VERSION = '1.6.2'
+PIE_SHA256 = '30e4dd8f597fb72599f3ca6129e908f3d8f53095e23f2fb5a2152bb69ace9231'
 PROBE = Path(__file__).resolve().with_name('pie_asset_names.php')
 EPOCH = (1980, 1, 1, 0, 0, 0)
 ARCHITECTURES = {'x86_64': 'x86_64', 'amd64': 'x86_64', 'x64': 'x86_64', 'arm64': 'arm64', 'aarch64': 'arm64'}

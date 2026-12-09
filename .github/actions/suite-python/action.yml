@@ -67,7 +67,7 @@ runs:
     - name: Install ruff
       if: inputs.lint == 'true' && inputs.rid == 'linux-x64'
       shell: bash
-      run: pip install ruff==0.17.3
+      run: pip install ruff==0.17.6
 
     - name: ruff check
       if: inputs.lint == 'true' && inputs.rid == 'linux-x64'

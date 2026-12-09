@@ -15,7 +15,7 @@ uv python install 3.14 "${FT_MINOR}t"
 ln -sfn python3.14 "$UV_PYTHON_BIN_DIR/python3"
 ln -sfn python3.14 "$UV_PYTHON_BIN_DIR/python"
 # CLI tools, on the GIL 3.14 (uv would otherwise pick the newest installed, the free-threaded one). ruff pinned to CI (hyper-test-python.yml); pyflakes so actionlint checks python run: steps.
-uv tool install --python 3.14 ruff==0.17.3
+uv tool install --python 3.14 ruff==0.17.6
 uv tool install --python 3.14 mypy
 uv tool install --python 3.14 'maturin>=1.15,<2.0'
 uv tool install --python 3.14 pyflakes
