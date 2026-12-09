@@ -163,7 +163,8 @@ artifact name has one producer (two producers of `native-<rid>` fail the upload)
   (`test_hyper_board.py` fails on a stale file). `board_gen.py` holds the order, the timeouts and
   the gating: a step runs unless the core or an earlier step of its own binding failed. A fetch
   keeps its source's `leg`, so `companion_map.py` has no board entries. A consumer's `ci.yml`
-  gates `core` and every `test-<binding>` but PHP's to pull requests and calls `board` off one;
+  gates `core` and every `test-<binding>` to pull requests and calls `board` off one, with
+  `board-php` beside it (`hyper-build-php-extension.yml` again, every platform);
   `hyper-build-wheels.yml` takes `native_wheels: false` there.
 - `hyper-pie-acceptance.yml` follows PHP: one `install` job per platform, calling `pie-install`
   once per slot.
