@@ -1397,6 +1397,24 @@ class WirePhpTests(unittest.TestCase):
         companion_wire.wire_php(root, PHP_ENV, environ={'GITHUB_ENV': str(self.github_env)})
         self.assertIn('hypercast-php/php_hypercast-v1.0.0-8.5-nts-vs17-x86_64.dll\n', self.github_env.read_text())
 
+    def test_wire_php_a_second_pass_replaces_the_first_and_a_foreign_build_is_refused(self):
+        # A job that builds several PHPs wires each slot in turn (php-ext-leg); on Windows the
+        # entry carries the minor and thread safety, so the second pass names another file.
+        first = php_checkout(Path(self.tmp.name) / 'one', {'php_hypercast-v1.0.0-8.4-nts-vs17-x86_64.dll': b'8.4'})
+        companion_wire.wire_php(first, PHP_ENV, environ={'GITHUB_ENV': str(self.github_env)})
+        earlier = companion_wire.php_extension_dir(first, 'hypercast') / 'php_hypercast-v1.0.0-8.4-nts-vs17-x86_64.dll'
+        self.assertTrue(earlier.is_file())
+        directory = companion_wire.php_extension_dir(first, 'hypercast')
+        later = directory / 'php_hypercast-v1.0.0-8.5-ts-vs17-x86_64.dll'
+        with mock.patch.object(companion_wire, 'php_extension_entry', return_value=(later.name, b'8.5')):
+            companion_wire.wire_php(first, PHP_ENV, environ={'GITHUB_ENV': str(self.github_env),
+                                                             'HYPERCAST_PHP_EXTENSION': str(earlier)})
+        self.assertEqual([p.name for p in directory.iterdir()], [later.name])
+        self.assertEqual(later.read_bytes(), b'8.5')
+        # The control: a registry build's path is still another extension, and refused.
+        with self.assertRaisesRegex(ValueError, 'HYPERCAST_PHP_EXTENSION is already set'):
+            companion_wire.wire_php(first, PHP_ENV, environ={'HYPERCAST_PHP_EXTENSION': str(first / 'php-ext' / 'hypercast.dll')})
+
     def test_wire_php_without_github_env_prints_the_variables(self):
         with mock.patch('sys.stdout', io.StringIO()) as out:
             self.wire({})

@@ -87,6 +87,10 @@ on:
         required: false
         type: boolean
         default: true
+      native_wheels:
+        description: "Build the eight native wheels here (the build-wheels job). False where hyper-board.yml's legs build them, each on the leg that built its core: the sdist and Pyodide jobs still run"
+        type: boolean
+        default: true
 
 jobs:
   # The optional sdist (`"sdist": true` in the caller's .github/hyper.json): `pip install`
@@ -456,7 +460,7 @@ jobs:
           report "built, suite passed"
 
   build-wheels:
-    if: inputs.mode != 'pr'
+    if: inputs.mode != 'pr' && inputs.native_wheels
     strategy:
       fail-fast: false
       matrix:
@@ -487,20 +491,20 @@ jobs:
           # hyper-core.yml's core-osx-x64 job). The wheel is abi3, so
           # building it needs no x86_64 interpreter. Installing it for the smoke test below
           # does, and `python_arch` gets one: the x64 CPython, which runs under Rosetta 2.
-          - os: macos-latest
+          - os: xcode-27
             rid: osx-x64
             target: x86_64-apple-darwin
             manylinux: ""
             python_arch: x64
-          - os: macos-latest
+          - os: xcode-27
             rid: osx-arm64
             target: aarch64-apple-darwin
             manylinux: ""
-          - os: windows-latest
+          - os: windows-2025-vs2026
             rid: win-x64
             target: x86_64-pc-windows-msvc
             manylinux: ""
-          - os: windows-11-arm
+          - os: windows-11-vs2026-arm
             rid: win-arm64
             target: aarch64-pc-windows-msvc
             manylinux: ""

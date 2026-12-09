@@ -23,7 +23,7 @@ LINTS = {
              'Test Java (JNI) on the primary JDK and the floor'),
     'python': ('hyper-test-python.yml', 'test', LINUX, ['Install ruff', 'ruff check', 'ruff format --check'], 'Test Python bindings'),
     'ruby': ('hyper-test-ruby.yml', 'test', LINUX, ['rake docs:check', 'rubocop'], 'Ruby (Magnus) — compat ABI'),
-    'php': ('hyper-build-php-extension.yml', 'build', "(inputs.mode == 'pr' || matrix.stubs)", ['phpcs'],
+    'php': ('hyper-build-php-extension.yml', 'build', "(inputs.mode == 'pr' || matrix.slots[0].stubs == 'true')", ['phpcs'],
             'Test the extension (composer test)'),
     'swift': ('hyper-test-swift.yml', 'test', "matrix.rid == 'osx-arm64'", ['Install SwiftLint', 'Lint', 'swift format lint'],
               'Test Swift bindings, the core linked in'),

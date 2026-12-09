@@ -34,7 +34,7 @@ COMPANION_INPUTS = {'hyper-test-ruby.yml': {'ruby_compat_version': '3.4'}}
 ECOSYSTEMS = ('rust', 'go', 'python', 'pyodide', 'npm', 'ruby', 'java', 'csharp', 'php', 'swift', 'r', 'c')
 # The rid a leg with no `rid` column runs on, from its runner label.
 RUNNER_RIDS = {'ubuntu-26.04': 'linux-x64', 'ubuntu-26.04-arm': 'linux-arm64',
-               'macos-latest': 'osx-arm64', 'xcode-27': 'osx-arm64'}
+               'xcode-27': 'osx-arm64'}
 # What the wasm build uploads its static archive as: hyper-build-wasm.yml's `artifact_name`
 # default, which HyperCast's ci.yml does not override.
 WASM_ARCHIVE = 'wasm-emscripten-staticlib'
@@ -230,7 +230,8 @@ def matrix_rows(job, mode='release'):
 
 
 def _entries(workflow, job_name, job, scope=None):
-    """The job's matrix entries: literal ones, the PHP build's computed release matrix, or one
+    """The job's matrix entries: literal ones, the PHP build's builds (one entry per zip, as a leg
+    is one: the job runs a platform's as slots), or one
     empty entry (no matrix, or one computed from inputs). With `scope` (the workflow's input
     defaults), an axis that is `${{ fromJSON(inputs.x) }}` takes the default's list."""
     if (workflow, job_name) == ('hyper-build-php-extension.yml', 'build'):
@@ -425,6 +426,11 @@ def producers(github=GITHUB):
         for job_name, job in (data.get('jobs') or {}).items():
             for entry in _entries(path.name, job_name, job, base):
                 scope = {**base, **{f'matrix.{k}': v for k, v in entry.items()}}
+                if (path.name, job_name) == ('hyper-build-php-extension.yml', 'build'):
+                    # The job reads a build as matrix.slots[N].<key>; whichever slot holds this
+                    # entry, the call's `with:` resolves to it.
+                    scope.update({f'matrix.slots[{slot}].{k}': v for k, v in entry.items()
+                                  for slot in range(php_ext_package.SLOTS)})
                 steps = workflow_steps.flatten(job.get('steps'), Path(github) / 'actions')
                 for template in _uploads(steps):
                     names.add(_resolve(template, scope))

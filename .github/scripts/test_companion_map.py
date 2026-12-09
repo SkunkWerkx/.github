@@ -116,8 +116,8 @@ class ProducerTests(unittest.TestCase):
         # one upload step.
         import php_ext_package
         legs = php_ext_package.matrix('release', ' '.join(php_ext_package.MINORS), '')['include']
-        self.assert_rename_is_caught('workflows/hyper-build-php-extension.yml', 'name: ${{ matrix.artifact }}',
-                                     'name: php-${{ matrix.artifact }}', [leg['artifact'] for leg in legs])
+        self.assert_rename_is_caught('actions/php-ext-leg/action.yml', 'name: ${{ inputs.artifact }}',
+                                     'name: php-${{ inputs.artifact }}', [leg['artifact'] for leg in legs])
 
     def test_renaming_the_magnus_upload_is_caught(self):
         # Negative control: the glibc, macOS and Windows platform gems' natives come only from
