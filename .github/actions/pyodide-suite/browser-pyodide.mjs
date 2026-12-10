@@ -195,7 +195,16 @@ try {
   const executablePath = findChrome();
   // --no-sandbox: Ubuntu 24.04+ runner images restrict the unprivileged user namespaces
   // Chrome's sandbox needs. The page only ever loads from this script's own server.
-  browser = await puppeteer.launch({ executablePath, headless: true, args: ["--no-sandbox"] });
+  // protocolTimeout: the one call below that waits for the whole suite is a single protocol
+  // message, and Puppeteer gives one 180 seconds unless told otherwise, whatever the page's
+  // own timeout says. A slow runner took 173 seconds over the suite on Node and lost the
+  // browser pass to that default; the job's timeout is the limit that matters.
+  browser = await puppeteer.launch({
+    executablePath,
+    headless: true,
+    args: ["--no-sandbox"],
+    protocolTimeout: 1_200_000,
+  });
   console.log(`${executablePath}: ${await browser.version()}`);
   const page = await browser.newPage();
   page.setDefaultTimeout(300_000);
