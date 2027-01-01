@@ -1293,7 +1293,7 @@ jobs:
         id: typescript_3
         if: ${{ !cancelled() && steps.core_ready.outcome == 'success' && (inputs.node && inputs.mode != 'pr') }}
 
-      - uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7.1.0
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
         id: typescript_4
         if: ${{ !cancelled() && steps.core_ready.outcome == 'success' && (inputs.node && inputs.mode != 'pr') && !contains(format('{0}', steps.typescript_3.outcome), 'failure') }}
         with:
@@ -2272,7 +2272,7 @@ jobs:
       # The addon, cross-built: the install and the napi CLI run on the arm64 Node, and --target
       # names the x86_64 triple. Then an x64 Node, which runs under Rosetta, loads it and runs
       # the suite: an x64 Node is a download away, where an x64 Ruby would be the leg.
-      - uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7.1.0
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
         id: typescript_4
         if: ${{ !cancelled() && steps.core_ready.outcome == 'success' && (inputs.node && inputs.mode != 'pr') && !contains(format('{0}', steps.typescript_3.outcome), 'failure') }}
         with:
@@ -2309,7 +2309,7 @@ jobs:
           [ "$archs" = x86_64 ] || { echo "::error::expected an x86_64 addon, got: $archs"; exit 1; }
 
 
-      - uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7.1.0
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
         id: typescript_8
         if: ${{ !cancelled() && steps.core_ready.outcome == 'success' && (inputs.node && inputs.mode != 'pr') && !contains(format('{0} {1} {2} {3} {4}', steps.typescript_3.outcome, steps.typescript_4.outcome, steps.typescript_5.outcome, steps.typescript_companions.outcome, steps.typescript_7.outcome), 'failure') }}
         with:

@@ -45,7 +45,7 @@ runs:
         components: ${{ inputs.lint == 'true' && inputs.rid == 'linux-x64' && 'rustfmt, clippy' || '' }}
         targets: ${{ runner.os == 'Windows' && 'x86_64-pc-windows-gnu' || '' }}
 
-    - uses: r-lib/actions/setup-r@f9a764fea8d5c63df6ef9a5c7795bf7deb5d7e05 # v2.14.0
+    - uses: r-lib/actions/setup-r@1e03434f9fdf4224c0fdecbfa86c12cc9505979a # v2.14.1
       with:
         r-version: ${{ inputs.r_version }}
         use-public-rspm: true
@@ -94,7 +94,7 @@ runs:
     # key matches any earlier cache for this OS, R and arch: with a pin, cache-version carries
     # its commit, so only that pin's cache is restored, and this run's is saved under it alone.
     # Without one it is the action's default, '1', and the key is as before.
-    - uses: r-lib/actions/setup-r-dependencies@f9a764fea8d5c63df6ef9a5c7795bf7deb5d7e05 # v2.14.0
+    - uses: r-lib/actions/setup-r-dependencies@1e03434f9fdf4224c0fdecbfa86c12cc9505979a # v2.14.1
       if: steps.companions.outputs.mode != 'release'
       with:
         install-pandoc: ${{ steps.pandoc.outputs.install }}
@@ -102,7 +102,7 @@ runs:
         cache-version: ${{ steps.companions.outputs.active == 'true' && format('companion-{0}', steps.companions.outputs.commit) || '1' }}
         extra-packages: any::rcmdcheck ${{ inputs.lint == 'true' && inputs.rid == 'linux-x64' && 'any::lintr' || '' }}
 
-    - uses: r-lib/actions/setup-r-dependencies@f9a764fea8d5c63df6ef9a5c7795bf7deb5d7e05 # v2.14.0
+    - uses: r-lib/actions/setup-r-dependencies@1e03434f9fdf4224c0fdecbfa86c12cc9505979a # v2.14.1
       if: steps.companions.outputs.mode == 'release'
       with:
         install-pandoc: ${{ steps.pandoc.outputs.install }}
@@ -177,7 +177,7 @@ runs:
       run: '"$FETCH_PYTHON" .hyperforge/.github/scripts/companion_origin.py r --root . --installed'
 
     - name: R CMD check the R package
-      uses: r-lib/actions/check-r-package@f9a764fea8d5c63df6ef9a5c7795bf7deb5d7e05 # v2.14.0
+      uses: r-lib/actions/check-r-package@1e03434f9fdf4224c0fdecbfa86c12cc9505979a # v2.14.1
       with:
         working-directory: r
         args: 'c("--no-manual", "--as-cran")'
@@ -190,7 +190,7 @@ runs:
     # R_LIB_FOR_PAK to GITHUB_ENV only when they are unset, so without these the floor R
     # would search the first R's libraries, find its pak missing and fail to load its
     # compiled packages. The check writes to its own directory so it cannot meet the first one's.
-    - uses: r-lib/actions/setup-r@f9a764fea8d5c63df6ef9a5c7795bf7deb5d7e05 # v2.14.0
+    - uses: r-lib/actions/setup-r@1e03434f9fdf4224c0fdecbfa86c12cc9505979a # v2.14.1
       if: ${{ inputs.mode != 'pr' && inputs.rid == 'linux-x64' && inputs.r_floor_version != '' && inputs.r_floor_version != inputs.r_version }}
       env:
         R_LIBS_SITE: ${{ runner.temp }}/r-floor/site-library
@@ -212,7 +212,7 @@ runs:
       shell: bash
       run: '"$FETCH_PYTHON" .hyperforge/.github/scripts/companion_wire.py r --root .'
 
-    - uses: r-lib/actions/setup-r-dependencies@f9a764fea8d5c63df6ef9a5c7795bf7deb5d7e05 # v2.14.0
+    - uses: r-lib/actions/setup-r-dependencies@1e03434f9fdf4224c0fdecbfa86c12cc9505979a # v2.14.1
       if: ${{ inputs.mode != 'pr' && inputs.rid == 'linux-x64' && inputs.r_floor_version != '' && inputs.r_floor_version != inputs.r_version && steps.companions.outputs.mode != 'release' }}
       env:
         R_LIBS_SITE: ${{ runner.temp }}/r-floor/site-library
@@ -224,7 +224,7 @@ runs:
         cache-version: ${{ steps.companions.outputs.active == 'true' && format('companion-{0}', steps.companions.outputs.commit) || '1' }}
         extra-packages: any::rcmdcheck
 
-    - uses: r-lib/actions/setup-r-dependencies@f9a764fea8d5c63df6ef9a5c7795bf7deb5d7e05 # v2.14.0
+    - uses: r-lib/actions/setup-r-dependencies@1e03434f9fdf4224c0fdecbfa86c12cc9505979a # v2.14.1
       if: ${{ inputs.mode != 'pr' && inputs.rid == 'linux-x64' && inputs.r_floor_version != '' && inputs.r_floor_version != inputs.r_version && steps.companions.outputs.mode == 'release' }}
       env:
         R_LIBS_SITE: ${{ runner.temp }}/r-floor/site-library
@@ -252,7 +252,7 @@ runs:
         R_LIBS_SITE: ${{ runner.temp }}/r-floor/site-library
         R_LIBS_USER: ${{ runner.temp }}/r-floor/library
         R_LIB_FOR_PAK: ${{ runner.temp }}/r-floor/site-library
-      uses: r-lib/actions/check-r-package@f9a764fea8d5c63df6ef9a5c7795bf7deb5d7e05 # v2.14.0
+      uses: r-lib/actions/check-r-package@1e03434f9fdf4224c0fdecbfa86c12cc9505979a # v2.14.1
       with:
         working-directory: r
         args: 'c("--no-manual", "--as-cran")'
