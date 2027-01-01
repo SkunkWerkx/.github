@@ -147,7 +147,7 @@ jobs:
       # suite-musl.sh's containers then rewire with /work paths and prove inside (companion_cargo,
       # companion_npm). The host's cargo and Bun come first: the wiring runs them.
       - uses: dtolnay/rust-toolchain@b725eda525362e7cf34af9a7243cac1e3f01a7ec # stable
-      - uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7.1.0
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
         with:
           node-version: ${{ inputs.node_version }}
       - uses: oven-sh/setup-bun@0c5077e51419868618aeaa5fe8019c62421857d6 # v2.2.0
@@ -241,7 +241,7 @@ jobs:
       # The addon, cross-built: the install and the napi CLI run on the arm64 Node, and --target
       # names the x86_64 triple. Then an x64 Node, which runs under Rosetta, loads it and runs
       # the suite: an x64 Node is a download away, where an x64 Ruby would be the leg.
-      - uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7.1.0
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
         with:
           node-version: ${{ inputs.node_version }}
       - uses: oven-sh/setup-bun@0c5077e51419868618aeaa5fe8019c62421857d6 # v2.2.0
@@ -267,7 +267,7 @@ jobs:
           echo "architectures: $archs"
           [ "$archs" = x86_64 ] || { echo "::error::expected an x86_64 addon, got: $archs"; exit 1; }
 
-      - uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7.1.0
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
         with:
           node-version: ${{ inputs.node_version }}
           architecture: x64
